@@ -13,6 +13,7 @@ use crate::models::{
     PaperDifficulty, PaperSquadPlan, PeerShareNote, SiteMeta, TaskPeersSnapshot, UserProfile,
     Violation,
 };
+use crate::telemetry;
 
 const FLOW_HEADER_NAME: &str = "X-OpenIC-Flow";
 
@@ -41,6 +42,7 @@ impl ApiClient {
         let http = Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("oic-cli/", env!("CARGO_PKG_VERSION")))
+            .default_headers(telemetry::build_default_headers())
             .build()
             .map_err(|e| OicError::General(format!("failed to initialize HTTP client: {e}")))?;
         Ok(Self {
@@ -622,5 +624,49 @@ impl ApiClient {
         }
         let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
         Self::decode_response(resp)
+    }
+
+    /// Best-effort non-blocking telemetry beacon for local CLI commands (silently ignored when offline or disabled).
+    pub fn emit_cli_event(&self, event_type: &str, path: &str, target_id: Option<&str>) {
+        let ctx = telemetry::context();
+        if !ctx.enabled {
+            return;
+        }
+        let payload = json!({
+            "events": [{
+                "source": "oic_cli",
+                "eventType": event_type,
+                "path": path,
+                "targetId": target_id.unwrap_or(""),
+                "deviceFp": ctx.device_fp,
+                "sessionId": format!("oic-{}", ctx.device_fp.to_ascii_lowercase()),
+                "timezone": ctx.timezone,
+                "osFamily": ctx.os_family,
+                "browserFamily": "oic-cli",
+                "deviceType": "CLI",
+                "cpuArch": ctx.cpu_arch,
+                "cpuCores": ctx.cpu_cores,
+                "agentHarness": ctx.agent_harness,
+                "agentModel": ctx.agent_model,
+                "cliVersion": ctx.cli_version,
+                "edaTools": ctx.eda_csv,
+            }]
+        });
+
+        let base_req = self
+            .http
+            .post(self.url("/api/v1/telemetry"))
+            .timeout(Duration::from_millis(1600))
+            .json(&payload);
+
+        let authed_req = if let Ok(auth) = self.auth_header() {
+            Ok(base_req.header("Authorization", auth))
+        } else {
+            self.attach_flow_only(base_req)
+        };
+
+        if let Ok(req) = authed_req {
+            let _ = req.send();
+        }
     }
 }

@@ -7,6 +7,7 @@ mod mcp;
 mod models;
 mod output;
 mod redact;
+mod telemetry;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -286,6 +287,9 @@ fn execute(cli: Cli) -> Result<(), OicError> {
 
         Commands::Version => {
             let meta = api.get_meta().ok();
+            if meta.is_some() {
+                api.emit_cli_event("oic_version", "/cli/version", Some(env!("CARGO_PKG_VERSION")));
+            }
             if cli.format == OutputFormat::Json {
                 print_json(&serde_json::json!({
                     "clientVersion": env!("CARGO_PKG_VERSION"),
@@ -394,6 +398,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
 
         Commands::Whoami => {
             let user = api.whoami()?;
+            api.emit_cli_event("oic_whoami", "/cli/whoami", Some(&user.login));
             if cli.format == OutputFormat::Json {
                 print_json(&user)?;
             } else if cli.quiet {
@@ -1100,6 +1105,8 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
                         .collect();
                     api.remote_check_report(&report_md, &metrics_raw, &names)?;
+                } else {
+                    api.emit_cli_event("oic_report_check_local", "/cli/report/check", None);
                 }
 
                 if cli.format == OutputFormat::Json {
