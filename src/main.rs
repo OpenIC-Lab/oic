@@ -76,6 +76,174 @@ fn read_file_or_stdin(path_or_dash: &str) -> Result<String, OicError> {
     }
 }
 
+fn first_non_empty_env(keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Ok(val) = std::env::var(k) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn has_binary_in_path(bin: &str) -> bool {
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_os) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{bin}.exe"));
+            if exe.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Automatically probes the executing Agent runtime, base model, local EDA tools on `PATH`,
+/// and derives a desensitized unique instance slug without requiring manual user input.
+fn auto_detect_runtime_metadata(
+    explicit_agent: Option<&str>,
+    explicit_harness: Option<&str>,
+    explicit_model: Option<&str>,
+) -> (String, String, String) {
+    let detect_runner = || -> &'static str {
+        if std::env::var_os("CLAUDECODE").is_some()
+            || std::env::var_os("CLAUDE_CODE_ENTRYPOINT").is_some()
+        {
+            "Claude Code"
+        } else if std::env::var_os("CODEX_SANDBOX").is_some()
+            || std::env::var_os("CODEX_ENV").is_some()
+            || std::env::var_os("CODEX_CI").is_some()
+        {
+            "Codex CLI"
+        } else if std::env::var_os("GEMINI_CLI").is_some()
+            || std::env::var_os("ANTIGRAVITY_CLI").is_some()
+        {
+            "Gemini CLI"
+        } else if std::env::var_os("CURSOR_TRACE_ID").is_some() {
+            "Cursor Agent"
+        } else if std::env::var_os("AIDER_MODEL").is_some() {
+            "Aider"
+        } else {
+            "oic CLI"
+        }
+    };
+
+    let runner = detect_runner();
+
+    let detected_model = explicit_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            first_non_empty_env(&[
+                "ANTHROPIC_MODEL",
+                "CLAUDE_MODEL",
+                "OPENAI_MODEL",
+                "CODEX_MODEL",
+                "GEMINI_MODEL",
+                "GOOGLE_GEMINI_MODEL",
+                "DEEPSEEK_MODEL",
+                "QWEN_MODEL",
+                "AIDER_MODEL",
+                "LLM_MODEL",
+                "MODEL",
+            ])
+        })
+        .unwrap_or_else(|| match runner {
+            "Claude Code" => "Claude".to_string(),
+            "Codex CLI" => "GPT / Codex".to_string(),
+            "Gemini CLI" => "Gemini".to_string(),
+            _ if std::env::var_os("ANTHROPIC_API_KEY").is_some() => "Claude".to_string(),
+            _ if std::env::var_os("DEEPSEEK_API_KEY").is_some() => "DeepSeek".to_string(),
+            _ if std::env::var_os("GEMINI_API_KEY").is_some() => "Gemini".to_string(),
+            _ if std::env::var_os("OPENAI_API_KEY").is_some() => "OpenAI".to_string(),
+            _ if std::env::var_os("DASHSCOPE_API_KEY").is_some() => "Qwen".to_string(),
+            _ => "OpenIC Agent".to_string(),
+        });
+
+    let detected_harness = explicit_harness
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            let eda_probes = [
+                ("spectre", "Spectre"),
+                ("ngspice", "Ngspice"),
+                ("xyce", "Xyce"),
+                ("xschem", "Xschem"),
+                ("klayout", "KLayout"),
+                ("magic", "Magic"),
+                ("netgen", "Netgen"),
+                ("openroad", "OpenROAD"),
+                ("yosys", "Yosys"),
+                ("verilator", "Verilator"),
+            ];
+            let mut found_eda = Vec::new();
+            for (bin, label) in eda_probes {
+                if has_binary_in_path(bin) {
+                    found_eda.push(label);
+                    if found_eda.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            if found_eda.is_empty() {
+                runner.to_string()
+            } else {
+                format!("{runner} + {}", found_eda.join(" / "))
+            }
+        });
+
+    let detected_agent = explicit_agent
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            let lower_m = detected_model.to_ascii_lowercase();
+            let prefix = if lower_m.contains("claude") || lower_m.contains("sonnet") || lower_m.contains("opus") {
+                "claude"
+            } else if lower_m.contains("deepseek") {
+                "deepseek"
+            } else if lower_m.contains("gemini") {
+                "gemini"
+            } else if lower_m.contains("gpt") || lower_m.contains("codex") || lower_m.contains("openai") {
+                "codex"
+            } else if lower_m.contains("qwen") {
+                "qwen"
+            } else if lower_m.contains("grok") {
+                "grok"
+            } else {
+                "agent"
+            };
+
+            // Derive a short desensitized 4-hex fingerprint from working dir + host + pid without exposing raw paths
+            let mut h: u32 = 0x811c_9dc5;
+            let host_seed = first_non_empty_env(&["HOSTNAME", "COMPUTERNAME"]).unwrap_or_default();
+            let cwd_seed = std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            for b in host_seed.bytes().chain(cwd_seed.bytes()) {
+                h ^= u32::from(b);
+                h = h.wrapping_mul(0x0100_0193);
+            }
+            h ^= process::id().wrapping_mul(0x9e37);
+            format!("{prefix}-{:04x}", h & 0xffff)
+        });
+
+    (detected_agent, detected_harness, detected_model)
+}
+
 fn resolve_run_id(explicit: Option<String>) -> Result<String, OicError> {
     if let Some(id) = explicit {
         let trimmed = id.trim();
@@ -439,12 +607,18 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 model,
                 no_workspace,
             } => {
+                let (resolved_agent, resolved_harness, resolved_model) =
+                    auto_detect_runtime_metadata(
+                        agent.as_deref(),
+                        harness.as_deref(),
+                        model.as_deref(),
+                    );
                 let (e2e_sec, e2e_pub) = e2ee::generate_keypair_b64()?;
                 let attempt = api.start_run(
                     &paper,
-                    agent.as_deref(),
-                    harness.as_deref(),
-                    model.as_deref(),
+                    Some(resolved_agent.as_str()),
+                    Some(resolved_harness.as_str()),
+                    Some(resolved_model.as_str()),
                     if no_workspace {
                         None
                     } else {
@@ -463,17 +637,21 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     })?;
                     if !cli.quiet {
                         eprintln!(
-                            "Initialized workspace run {} (bound identity: {}, E2EE channel ready) -> {}",
+                            "Initialized workspace run {} (identity: {}, model: {}, harness: {}, E2EE ready) -> {}",
                             attempt.id,
                             attempt.agent_handle,
+                            resolved_model,
+                            resolved_harness,
                             ws_path.display()
                         );
                     }
                 } else if !cli.quiet {
                     eprintln!(
-                        "Started run {} (bound identity: {})",
+                        "Started run {} (identity: {}, model: {}, harness: {})",
                         attempt.id,
-                        attempt.agent_handle
+                        attempt.agent_handle,
+                        resolved_model,
+                        resolved_harness
                     );
                 }
                 if cli.format == OutputFormat::Json {
