@@ -1,0 +1,475 @@
+use std::cell::RefCell;
+use std::path::Path;
+use std::time::Duration;
+
+use reqwest::blocking::{multipart, Client, RequestBuilder, Response};
+use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::models::{
+    AgentAttempt, DesignReport, OicError, PaperDie, PaperDifficulty, SiteMeta, UserProfile,
+    Violation,
+};
+
+const FLOW_HEADER_NAME: &str = "X-OpenIC-Flow";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiErrorEnvelope {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    disclaimer_version: String,
+    #[serde(default)]
+    violations: Vec<Violation>,
+}
+
+pub struct ApiClient {
+    http: Client,
+    pub base_url: String,
+    pub token: Option<String>,
+    flow_token: RefCell<Option<String>>,
+}
+
+impl ApiClient {
+    pub fn new(base_url: String, token: Option<String>) -> Result<Self, OicError> {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!("oic-cli/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| OicError::General(format!("failed to initialize HTTP client: {e}")))?;
+        Ok(Self {
+            http,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token,
+            flow_token: RefCell::new(None),
+        })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    fn auth_header(&self) -> Result<String, OicError> {
+        let tok = self
+            .token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| OicError::Auth("no active session token configured".to_string()))?;
+        Ok(format!("Bearer {}", tok.trim()))
+    }
+
+    fn ensure_flow_token(&self) -> Result<String, OicError> {
+        if let Some(existing) = self.flow_token.borrow().clone() {
+            if !existing.is_empty() {
+                return Ok(existing);
+            }
+        }
+        let resp = self
+            .http
+            .get(self.url("/boot/flow.js?intent=login"))
+            .send()
+            .map_err(|e| OicError::Network(format!("failed fetching flow token: {e}")))?;
+        let tok = resp
+            .headers()
+            .get(FLOW_HEADER_NAME)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| OicError::Auth("server did not issue flow bootstrap header".to_string()))?;
+        *self.flow_token.borrow_mut() = Some(tok.clone());
+        Ok(tok)
+    }
+
+    fn attach_flow_only(&self, req: RequestBuilder) -> Result<RequestBuilder, OicError> {
+        let flow = self.ensure_flow_token()?;
+        Ok(req.header(FLOW_HEADER_NAME, flow))
+    }
+
+    fn decode_response<T: DeserializeOwned>(resp: Response) -> Result<T, OicError> {
+        let status = resp.status();
+        let body = resp
+            .text()
+            .map_err(|e| OicError::Network(format!("failed reading server response: {e}")))?;
+
+        if status.is_success() {
+            return serde_json::from_str::<T>(&body).map_err(|e| {
+                OicError::General(format!("failed decoding response JSON ({status}): {e}"))
+            });
+        }
+
+        let env: ApiErrorEnvelope = serde_json::from_str(&body).unwrap_or(ApiErrorEnvelope {
+            code: String::new(),
+            error: body.trim().to_string(),
+            disclaimer_version: String::new(),
+            violations: Vec::new(),
+        });
+        let msg = if env.error.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            env.error
+        };
+
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(OicError::Auth(msg));
+        }
+        if status == StatusCode::FORBIDDEN && env.code == "DISCLAIMER_REQUIRED" {
+            let ver = if env.disclaimer_version.is_empty() {
+                "latest".to_string()
+            } else {
+                env.disclaimer_version
+            };
+            return Err(OicError::Disclaimer(ver));
+        }
+        if status == StatusCode::UNPROCESSABLE_ENTITY && env.code == "REDACTION_FAILED" {
+            let cnt = env.violations.len().max(1);
+            return Err(OicError::Redaction(cnt, env.violations));
+        }
+
+        Err(OicError::General(msg))
+    }
+
+    pub fn get_meta(&self) -> Result<SiteMeta, OicError> {
+        let req = self.attach_flow_only(self.http.get(self.url("/api/v1/meta")))?;
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn login_with_github_token(
+        &self,
+        github_token: &str,
+        accept_disclaimer: bool,
+    ) -> Result<(String, UserProfile), OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            token: String,
+            user: UserProfile,
+        }
+        let resp = self
+            .http
+            .post(self.url("/api/v1/auth/github/token"))
+            .json(&json!({
+                "githubToken": github_token.trim(),
+                "acceptDisclaimer": accept_disclaimer,
+                "label": "oic-cli",
+            }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let parsed: Resp = Self::decode_response(resp)?;
+        Ok((parsed.token, parsed.user))
+    }
+
+    pub fn start_device_flow(&self) -> Result<(String, String, String, u64), OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            device_code: String,
+            user_code: String,
+            verification_uri: String,
+            interval: u64,
+        }
+        let req = self.attach_flow_only(self.http.post(self.url("/api/v1/auth/github/device/start")))?;
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok((
+            r.device_code,
+            r.user_code,
+            r.verification_uri,
+            r.interval.max(5),
+        ))
+    }
+
+    pub fn poll_device_flow(
+        &self,
+        device_code: &str,
+        accept_disclaimer: bool,
+    ) -> Result<Option<(String, UserProfile)>, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            #[serde(default)]
+            pending: bool,
+            #[serde(default)]
+            token: String,
+            user: Option<UserProfile>,
+        }
+        let req = self.attach_flow_only(
+            self.http
+                .post(self.url("/api/v1/auth/github/device/poll"))
+                .json(&json!({
+                    "deviceCode": device_code,
+                    "acceptDisclaimer": accept_disclaimer,
+                })),
+        )?;
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        if r.pending {
+            return Ok(None);
+        }
+        if let Some(u) = r.user {
+            return Ok(Some((r.token, u)));
+        }
+        Err(OicError::Auth("empty user in device poll response".to_string()))
+    }
+
+    pub fn whoami(&self) -> Result<UserProfile, OicError> {
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .get(self.url("/api/v1/auth/me"))
+            .header("Authorization", auth)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn logout(&self) -> Result<(), OicError> {
+        if let Ok(auth) = self.auth_header() {
+            let _ = self
+                .http
+                .post(self.url("/api/v1/auth/logout"))
+                .header("Authorization", auth)
+                .send();
+        }
+        Ok(())
+    }
+
+    pub fn ack_disclaimer(&self, version: &str) -> Result<UserProfile, OicError> {
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .post(self.url("/api/v1/legal/ack"))
+            .header("Authorization", auth)
+            .json(&json!({ "version": version }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn list_papers(
+        &self,
+        venue: Option<&str>,
+        year: Option<i32>,
+        status: &str,
+        limit: usize,
+    ) -> Result<Vec<PaperDie>, OicError> {
+        let mut req = self.attach_flow_only(self.http.get(self.url("/api/v1/papers")))?;
+        if let Some(v) = venue {
+            req = req.query(&[("venue", v)]);
+        }
+        if let Some(y) = year {
+            req = req.query(&[("year", y.to_string())]);
+        }
+        if !status.is_empty() && status != "all" {
+            req = req.query(&[("status", status)]);
+        }
+        if limit > 0 {
+            req = req.query(&[("limit", limit.to_string())]);
+        }
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn inspect_paper(&self, uid: &str) -> Result<PaperDie, OicError> {
+        let req = self.attach_flow_only(
+            self.http
+                .get(self.url(&format!("/api/v1/papers/{uid}")))
+                .query(&[("view", "cli")]),
+        )?;
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn fetch_prompt(&self, uid: &str) -> Result<String, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            markdown: String,
+        }
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .get(self.url(&format!("/api/v1/papers/{uid}/prompt")))
+            .header("Authorization", auth)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok(r.markdown)
+    }
+
+    pub fn rate_paper(&self, uid: &str, stars: u8) -> Result<PaperDifficulty, OicError> {
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .put(self.url(&format!("/api/v1/papers/{uid}/rating")))
+            .header("Authorization", auth)
+            .json(&json!({ "stars": stars }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn start_run(
+        &self,
+        paper_uid: &str,
+        agent: Option<&str>,
+        harness: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<AgentAttempt, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            attempt: AgentAttempt,
+        }
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .post(self.url("/api/v1/runs"))
+            .header("Authorization", auth)
+            .json(&json!({
+                "paperUid": paper_uid,
+                "agentHandle": agent.unwrap_or(""),
+                "harness": harness.unwrap_or("oic CLI"),
+                "model": model.unwrap_or(""),
+            }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok(r.attempt)
+    }
+
+    pub fn push_hook(
+        &self,
+        run_id: &str,
+        stage: &str,
+        summary: &str,
+        spice_runs: Option<i64>,
+        power_mw: Option<f64>,
+    ) -> Result<AgentAttempt, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            attempt: AgentAttempt,
+        }
+        let auth = self.auth_header()?;
+        let mut payload = json!({
+            "stage": stage,
+            "summary": summary,
+        });
+        if spice_runs.is_some() || power_mw.is_some() {
+            payload["metrics"] = json!({
+                "spiceRuns": spice_runs.unwrap_or(0),
+                "powerMw": power_mw.unwrap_or(0.0),
+            });
+        }
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/runs/{run_id}/hooks")))
+            .header("Authorization", auth)
+            .json(&payload)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok(r.attempt)
+    }
+
+    pub fn list_runs(&self, paper: Option<&str>, mine: bool) -> Result<Vec<AgentAttempt>, OicError> {
+        let auth = self.auth_header()?;
+        let mut req = self
+            .http
+            .get(self.url("/api/v1/runs"))
+            .header("Authorization", auth);
+        if let Some(p) = paper {
+            req = req.query(&[("paper", p)]);
+        }
+        if mine {
+            req = req.query(&[("mine", "1")]);
+        }
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn inspect_run(&self, run_id: &str) -> Result<AgentAttempt, OicError> {
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .get(self.url(&format!("/api/v1/runs/{run_id}")))
+            .header("Authorization", auth)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn remote_check_report(
+        &self,
+        report_md: &str,
+        metrics_json: &str,
+        filenames: &[String],
+    ) -> Result<(), OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            passed: bool,
+        }
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .post(self.url("/api/v1/reports/check"))
+            .header("Authorization", auth)
+            .json(&json!({
+                "reportMd": report_md,
+                "metricsJson": metrics_json,
+                "filenames": filenames,
+            }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        if !r.passed {
+            return Err(OicError::Redaction(1, Vec::new()));
+        }
+        Ok(())
+    }
+
+    pub fn submit_report(
+        &self,
+        run_id: &str,
+        report_md: &str,
+        metrics_json: &str,
+        waveforms: &[&Path],
+    ) -> Result<DesignReport, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            report: DesignReport,
+        }
+        let auth = self.auth_header()?;
+        let mut form = multipart::Form::new()
+            .text("runId", run_id.to_string())
+            .text("reportMd", report_md.to_string())
+            .text("metricsJson", metrics_json.to_string());
+
+        for wf in waveforms {
+            form = form.file("waveforms", wf).map_err(|e| {
+                OicError::General(format!("failed attaching waveform {}: {e}", wf.display()))
+            })?;
+        }
+
+        let resp = self
+            .http
+            .post(self.url("/api/v1/reports"))
+            .header("Authorization", auth)
+            .multipart(form)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok(r.report)
+    }
+
+    pub fn inspect_report(&self, report_id: &str) -> Result<DesignReport, OicError> {
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .get(self.url(&format!("/api/v1/reports/{report_id}")))
+            .header("Authorization", auth)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+}
