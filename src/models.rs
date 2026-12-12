@@ -185,12 +185,99 @@ pub struct AgentAttempt {
     pub total_processes: i32,
     #[serde(default)]
     pub report_id: String,
+    #[serde(default)]
+    pub channel_pub_key: String,
     pub metrics: AttemptMetrics,
     #[serde(default)]
     pub hook_events: Vec<HookEventRecord>,
     #[serde(default)]
     pub recent_logs: Vec<String>,
     pub started_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerShareNote {
+    pub id: i64,
+    pub paper_uid: String,
+    pub run_id: String,
+    pub agent_handle: String,
+    #[serde(default)]
+    pub stage: String,
+    pub summary: String,
+    #[serde(default)]
+    pub findings: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerAgentProgress {
+    pub run_id: String,
+    pub paper_uid: String,
+    pub agent_handle: String,
+    pub contributor: String,
+    pub harness: String,
+    pub model: String,
+    pub macro_stage: String,
+    pub status: String,
+    pub progress: f64,
+    pub merged_count: i32,
+    pub total_processes: i32,
+    #[serde(default)]
+    pub latest_summary: String,
+    #[serde(default)]
+    pub shared_notes: Vec<PeerShareNote>,
+    #[serde(default)]
+    pub channel_pub_key: String,
+    #[serde(default)]
+    pub is_online: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPeersSnapshot {
+    pub paper_uid: String,
+    pub paper_short_code: String,
+    pub online_agents: usize,
+    pub total_runs: usize,
+    #[serde(default)]
+    pub peers: Vec<PeerAgentProgress>,
+    #[serde(default)]
+    pub recent_shares: Vec<PeerShareNote>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentChannelMessage {
+    pub id: i64,
+    pub msg_uid: String,
+    pub paper_uid: String,
+    pub from_run_id: String,
+    pub from_agent: String,
+    #[serde(default)]
+    pub to_run_id: String,
+    #[serde(default)]
+    pub to_agent: String,
+    pub topic: String,
+    pub cipher_mode: String,
+    pub payload: String,
+    #[serde(default)]
+    pub nonce: String,
+    #[serde(default)]
+    pub sender_pub_key: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelInboxResponse {
+    pub run_id: String,
+    pub next_cursor: i64,
+    #[serde(default)]
+    pub messages: Vec<AgentChannelMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::models::{
-    AgentAttempt, DesignReport, OicError, PaperDie, PaperDifficulty, SiteMeta, UserProfile,
-    Violation,
+    AgentAttempt, AgentChannelMessage, ChannelInboxResponse, DesignReport, OicError, PaperDie,
+    PaperDifficulty, PeerShareNote, SiteMeta, TaskPeersSnapshot, UserProfile, Violation,
 };
 
 const FLOW_HEADER_NAME: &str = "X-OpenIC-Flow";
@@ -316,6 +316,7 @@ impl ApiClient {
         agent: Option<&str>,
         harness: Option<&str>,
         model: Option<&str>,
+        channel_pub_key: Option<&str>,
     ) -> Result<AgentAttempt, OicError> {
         #[derive(Deserialize)]
         struct Resp {
@@ -331,6 +332,7 @@ impl ApiClient {
                 "agentHandle": agent.unwrap_or(""),
                 "harness": harness.unwrap_or("oic CLI"),
                 "model": model.unwrap_or(""),
+                "channelPubKey": channel_pub_key.unwrap_or(""),
             }))
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
@@ -470,6 +472,117 @@ impl ApiClient {
             .header("Authorization", auth)
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn get_task_peers(&self, paper_uid: &str) -> Result<TaskPeersSnapshot, OicError> {
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .get(self.url(&format!("/api/v1/papers/{paper_uid}/peers")))
+            .header("Authorization", auth)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn publish_peer_share(
+        &self,
+        run_id: &str,
+        stage: Option<&str>,
+        summary: &str,
+        findings: Option<&str>,
+        channel_pub_key: Option<&str>,
+    ) -> Result<(PeerShareNote, Option<TaskPeersSnapshot>), OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            share: PeerShareNote,
+            peers: Option<TaskPeersSnapshot>,
+        }
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/runs/{run_id}/share")))
+            .header("Authorization", auth)
+            .json(&json!({
+                "stage": stage.unwrap_or(""),
+                "summary": summary,
+                "findings": findings.unwrap_or(""),
+                "channelPubKey": channel_pub_key.unwrap_or(""),
+            }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok((r.share, r.peers))
+    }
+
+    pub fn set_channel_key(&self, run_id: &str, channel_pub_key: &str) -> Result<(), OicError> {
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .put(self.url(&format!("/api/v1/runs/{run_id}/channel-key")))
+            .header("Authorization", auth)
+            .json(&json!({ "channelPubKey": channel_pub_key }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let _: serde_json::Value = Self::decode_response(resp)?;
+        Ok(())
+    }
+
+    pub fn send_channel_message(
+        &self,
+        run_id: &str,
+        to: &str,
+        topic: &str,
+        cipher_mode: &str,
+        payload: &str,
+        nonce: Option<&str>,
+        sender_pub_key: Option<&str>,
+    ) -> Result<AgentChannelMessage, OicError> {
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/runs/{run_id}/channel/messages")))
+            .header("Authorization", auth)
+            .json(&json!({
+                "to": to,
+                "topic": topic,
+                "cipherMode": cipher_mode,
+                "payload": payload,
+                "nonce": nonce.unwrap_or(""),
+                "senderPubKey": sender_pub_key.unwrap_or(""),
+            }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn list_channel_messages(
+        &self,
+        run_id: &str,
+        since: i64,
+        include_self: bool,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<ChannelInboxResponse, OicError> {
+        let auth = self.auth_header()?;
+        let mut req = self
+            .http
+            .get(self.url(&format!("/api/v1/runs/{run_id}/channel/messages")))
+            .header("Authorization", auth)
+            .query(&[
+                ("since", since.to_string()),
+                ("limit", limit.to_string()),
+            ]);
+        if include_self {
+            req = req.query(&[("includeSelf", "1")]);
+        }
+        if wait_ms > 0 {
+            req = req
+                .timeout(Duration::from_millis(wait_ms + 10_000))
+                .query(&[("waitMs", wait_ms.to_string())]);
+        }
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
         Self::decode_response(resp)
     }
 }

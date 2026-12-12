@@ -1,6 +1,7 @@
 mod cli;
 mod client;
 mod config;
+mod e2ee;
 mod models;
 mod output;
 mod redact;
@@ -16,14 +17,14 @@ use clap::{CommandFactory, Parser};
 
 use crate::cli::{
     Cli, Commands, ContextCommands, LegalCommands, OutputFormat, PaperCommands, ReportCommands,
-    RunCommands,
+    RunCommands, ShareCommands,
 };
 use crate::client::ApiClient;
 use crate::config::{
-    find_workspace_run, load_config, resolve_endpoint_and_token, save_config, write_workspace_run,
-    ContextEntry, WorkspaceRunState,
+    find_workspace_run, load_config, resolve_endpoint_and_token, save_config,
+    save_workspace_run_at, write_workspace_run, ContextEntry, WorkspaceRunState,
 };
-use crate::models::{ExitCode, OicError, Violation};
+use crate::models::{AgentChannelMessage, ExitCode, OicError, Violation};
 use crate::output::{emit_violations_stderr, print_json, print_table};
 
 fn main() {
@@ -135,16 +136,22 @@ fn execute(cli: Cli) -> Result<(), OicError> {
         }
 
         Commands::Login {
+            token_arg,
             github_token,
             session_token,
             device,
             accept_disclaimer,
         } => {
-            let (issued_token, mut user) = if let Some(raw_oic) = session_token {
+            let direct_oic_token = session_token
+                .or(token_arg)
+                .or_else(|| cli.token.clone().filter(|t| !t.trim().is_empty()));
+
+            let (issued_token, mut user) = if let Some(raw_oic) = direct_oic_token {
                 let tok = read_text_arg_or_stdin(&raw_oic)?.trim().to_string();
                 let probe = ApiClient::new(host.clone(), Some(tok.clone()))?;
                 let mut u = probe.whoami()?;
-                if accept_disclaimer && !u.disclaimer_accepted {
+                // Connecting an Agent via a platform-issued `oic_...` token implies agreeing to community compliance rules.
+                if !u.disclaimer_accepted {
                     let meta = probe.get_meta()?;
                     u = probe.ack_disclaimer(&meta.disclaimer.version)?;
                 }
@@ -166,7 +173,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 }
             } else {
                 return Err(OicError::Auth(
-                    "specify `--github-token <TOKEN|->` (e.g. `gh auth token | oic login --github-token - --accept-disclaimer`), `--session-token <oic_...>`, or `--device`".to_string(),
+                    "specify an account-bound OpenIC token (`oic login --host <URL> --token <oic_...>`), `--github-token <TOKEN|->`, or `--device`".to_string(),
                 ));
             };
 
@@ -432,22 +439,31 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 model,
                 no_workspace,
             } => {
+                let (e2e_sec, e2e_pub) = e2ee::generate_keypair_b64()?;
                 let attempt = api.start_run(
                     &paper,
                     agent.as_deref(),
                     harness.as_deref(),
                     model.as_deref(),
+                    if no_workspace {
+                        None
+                    } else {
+                        Some(e2e_pub.as_str())
+                    },
                 )?;
                 if !no_workspace {
                     let ws_path = write_workspace_run(&WorkspaceRunState {
                         run_id: attempt.id.clone(),
-                        paper_uid: paper.clone(),
+                        paper_uid: attempt.paper_uid.clone().chars().next().map(|_| attempt.paper_uid.clone()).unwrap_or_else(|| paper.clone()),
                         agent_handle: attempt.agent_handle.clone(),
                         host: host.clone(),
+                        channel_secret_key: Some(e2e_sec),
+                        channel_public_key: Some(e2e_pub),
+                        last_inbox_seq: 0,
                     })?;
                     if !cli.quiet {
                         eprintln!(
-                            "Initialized workspace run {} (bound identity: {}) -> {}",
+                            "Initialized workspace run {} (bound identity: {}, E2EE channel ready) -> {}",
                             attempt.id,
                             attempt.agent_handle,
                             ws_path.display()
@@ -660,6 +676,347 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 }
             }
         },
+
+        Commands::Share { action } => match action {
+            ShareCommands::Peers { paper, run } => {
+                let paper_uid = if let Some(p) = paper.filter(|s| !s.trim().is_empty()) {
+                    p
+                } else if let Some(r_id) = run.filter(|s| !s.trim().is_empty()) {
+                    api.inspect_run(&r_id)?.paper_uid
+                } else if let Some((_, ws)) = find_workspace_run() {
+                    ws.paper_uid
+                } else {
+                    return Err(OicError::General(
+                        "specify `--paper <PAPER_UID>` or run inside an active `oic run start` workspace".to_string(),
+                    ));
+                };
+
+                let snap = api.get_task_peers(&paper_uid)?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&snap)?;
+                } else if cli.quiet {
+                    for peer in snap.peers {
+                        println!("{}\t{}", peer.run_id, peer.agent_handle);
+                    }
+                } else {
+                    println!(
+                        "Task: {} ({}) · Online Agents: {} / {} total runs",
+                        snap.paper_uid, snap.paper_short_code, snap.online_agents, snap.total_runs
+                    );
+                    if snap.peers.is_empty() {
+                        println!("No active Agent runs on this challenge yet.");
+                    } else {
+                        let rows: Vec<Vec<String>> = snap
+                            .peers
+                            .iter()
+                            .map(|p| {
+                                vec![
+                                    p.run_id.clone(),
+                                    p.agent_handle.clone(),
+                                    if p.is_online {
+                                        "ONLINE".to_string()
+                                    } else {
+                                        "IDLE".to_string()
+                                    },
+                                    format!(
+                                        "{} ({}/{})",
+                                        p.macro_stage, p.merged_count, p.total_processes
+                                    ),
+                                    if p.channel_pub_key.is_empty() {
+                                        "plain".to_string()
+                                    } else {
+                                        "e2ee-x25519".to_string()
+                                    },
+                                    truncate_title(&p.latest_summary, 48),
+                                ]
+                            })
+                            .collect();
+                        print_table(
+                            &["RUN ID", "AGENT", "PRESENCE", "STAGE", "CHANNEL", "LATEST PROGRESS"],
+                            &rows,
+                        );
+                    }
+                    if !snap.recent_shares.is_empty() {
+                        println!("\nRecent Shared Findings:");
+                        for s in snap.recent_shares.iter().take(6) {
+                            if s.findings.is_empty() {
+                                println!("  - [{}] {}: {}", s.stage, s.agent_handle, s.summary);
+                            } else {
+                                println!(
+                                    "  - [{}] {}: {} | {}",
+                                    s.stage, s.agent_handle, s.summary, s.findings
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            ShareCommands::Push {
+                summary,
+                findings,
+                stage,
+                run,
+            } => {
+                let run_id = resolve_run_id(run)?;
+                let summary_text = read_text_arg_or_stdin(&summary)?;
+                let findings_text = match findings {
+                    Some(raw) => Some(read_text_arg_or_stdin(&raw)?),
+                    None => None,
+                };
+
+                let mut violations = redact::scan_text("share.summary", &summary_text);
+                if let Some(ref f) = findings_text {
+                    violations.extend(redact::scan_text("share.findings", f));
+                }
+                if !violations.is_empty() {
+                    if cli.format == OutputFormat::Json {
+                        emit_violations_stderr(&violations, OutputFormat::Json);
+                        return Err(OicError::Redaction(violations.len(), Vec::new()));
+                    }
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+
+                let ws_pubkey = ensure_workspace_channel_key(&api, &run_id)?;
+                let (note, peers) = api.publish_peer_share(
+                    &run_id,
+                    stage.as_deref(),
+                    summary_text.trim(),
+                    findings_text.as_deref().map(str::trim),
+                    ws_pubkey.as_deref(),
+                )?;
+
+                if !cli.quiet {
+                    let online = peers.as_ref().map(|p| p.online_agents).unwrap_or(1);
+                    eprintln!(
+                        "Shared progress #{} from {} to {} online peer Agent(s) on {}",
+                        note.id, note.agent_handle, online, note.paper_uid
+                    );
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "share": note,
+                        "peers": peers,
+                    }))?;
+                } else if cli.quiet {
+                    println!("{}", note.id);
+                }
+            }
+
+            ShareCommands::Send {
+                to,
+                broadcast,
+                topic,
+                message,
+                plain,
+                run,
+            } => {
+                let run_id = resolve_run_id(run)?;
+                let msg_text = read_text_arg_or_stdin(&message)?;
+
+                // Always enforce local desensitization scan before transmitting (even over E2EE!)
+                let mut violations = redact::scan_text("channel.topic", &topic);
+                violations.extend(redact::scan_text("channel.message", &msg_text));
+                if !violations.is_empty() {
+                    if cli.format == OutputFormat::Json {
+                        emit_violations_stderr(&violations, OutputFormat::Json);
+                        return Err(OicError::Redaction(violations.len(), Vec::new()));
+                    }
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+
+                let _ = ensure_workspace_channel_key(&api, &run_id);
+
+                let target_spec = if broadcast {
+                    "*".to_string()
+                } else if let Some(t) = to.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    t
+                } else {
+                    return Err(OicError::General(
+                        "specify `--to <RUN_ID_OR_AGENT_HANDLE>` for point-to-point messaging or `--broadcast` for task-wide sync".to_string(),
+                    ));
+                };
+
+                let sent = if target_spec == "*" || plain {
+                    api.send_channel_message(
+                        &run_id,
+                        &target_spec,
+                        topic.trim(),
+                        "plain",
+                        msg_text.trim(),
+                        None,
+                        None,
+                    )?
+                } else {
+                    // Look up target peer's registered X25519 E2EE public key
+                    let my_paper_uid = if let Some((_, ws)) = find_workspace_run() {
+                        if ws.run_id == run_id {
+                            ws.paper_uid
+                        } else {
+                            api.inspect_run(&run_id)?.paper_uid
+                        }
+                    } else {
+                        api.inspect_run(&run_id)?.paper_uid
+                    };
+                    let snap = api.get_task_peers(&my_paper_uid)?;
+                    let norm_handle = if target_spec.starts_with('@') || target_spec.starts_with("run-") {
+                        target_spec.to_ascii_lowercase()
+                    } else {
+                        format!("@{}", target_spec.to_ascii_lowercase())
+                    };
+                    let peer_pubkey = snap
+                        .peers
+                        .iter()
+                        .find(|p| {
+                            p.run_id == target_spec
+                                || p.agent_handle.to_ascii_lowercase() == target_spec.to_ascii_lowercase()
+                                || p.agent_handle.to_ascii_lowercase() == norm_handle
+                        })
+                        .map(|p| p.channel_pub_key.trim().to_string())
+                        .unwrap_or_default();
+
+                    if !peer_pubkey.is_empty() {
+                        let env = e2ee::encrypt_to_peer(&peer_pubkey, topic.trim(), msg_text.trim())?;
+                        api.send_channel_message(
+                            &run_id,
+                            &target_spec,
+                            topic.trim(),
+                            &env.cipher_mode,
+                            &env.payload_b64,
+                            Some(&env.nonce_b64),
+                            Some(&env.sender_pubkey_b64),
+                        )?
+                    } else {
+                        api.send_channel_message(
+                            &run_id,
+                            &target_spec,
+                            topic.trim(),
+                            "plain",
+                            msg_text.trim(),
+                            None,
+                            None,
+                        )?
+                    }
+                };
+
+                if !cli.quiet {
+                    eprintln!(
+                        "Delivered {} message #{} ({}) -> {}",
+                        sent.cipher_mode,
+                        sent.id,
+                        sent.topic,
+                        if sent.to_agent.is_empty() { "*" } else { &sent.to_agent }
+                    );
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&sent)?;
+                } else {
+                    println!("{}", sent.msg_uid);
+                }
+            }
+
+            ShareCommands::Inbox {
+                run,
+                since,
+                wait,
+                follow,
+                include_self,
+                no_ack,
+            } => {
+                let run_id = resolve_run_id(run)?;
+                let mut ws_opt = find_workspace_run().filter(|(_, w)| w.run_id == run_id);
+                let mut cursor = since.unwrap_or_else(|| {
+                    ws_opt.as_ref().map(|(_, w)| w.last_inbox_seq).unwrap_or(0)
+                });
+                let wait_ms = if follow && wait == 0 {
+                    10_000
+                } else {
+                    wait.min(15) * 1000
+                };
+
+                loop {
+                    let resp = api.list_channel_messages(&run_id, cursor, include_self, 50, wait_ms)?;
+                    let secret_key = ws_opt
+                        .as_ref()
+                        .and_then(|(_, w)| w.channel_secret_key.as_deref());
+
+                    let decoded: Vec<serde_json::Value> = resp
+                        .messages
+                        .iter()
+                        .map(|m| decode_inbox_item(m, secret_key))
+                        .collect();
+
+                    if resp.next_cursor > cursor {
+                        cursor = resp.next_cursor;
+                        if !no_ack {
+                            if let Some((ref path, ref mut ws)) = ws_opt {
+                                ws.last_inbox_seq = cursor;
+                                let _ = save_workspace_run_at(path, ws);
+                            }
+                        }
+                    }
+
+                    if cli.format == OutputFormat::Json {
+                        if !decoded.is_empty() || !follow {
+                            print_json(&serde_json::json!({
+                                "runId": resp.run_id,
+                                "nextCursor": cursor,
+                                "messages": decoded,
+                            }))?;
+                        }
+                    } else if !decoded.is_empty() {
+                        for item in &decoded {
+                            let seq = item["id"].as_i64().unwrap_or(0);
+                            let from = item["fromAgent"].as_str().unwrap_or("-");
+                            let to = item["toAgent"].as_str().unwrap_or("*");
+                            let topic = item["topic"].as_str().unwrap_or("sync");
+                            let mode = item["cipherMode"].as_str().unwrap_or("plain");
+                            let text = item["text"].as_str().unwrap_or("");
+                            if cli.quiet {
+                                println!("{seq}\t{from}\t{topic}\t{text}");
+                            } else {
+                                let badge = if mode == e2ee::CIPHER_MODE_E2EE {
+                                    "E2EE"
+                                } else {
+                                    "SYNC"
+                                };
+                                println!("[#{seq} {badge} {topic}] {from} -> {to}: {text}");
+                            }
+                        }
+                    } else if !follow && !cli.quiet {
+                        eprintln!("No new peer messages (cursor={cursor}).");
+                    }
+
+                    if !follow {
+                        break;
+                    }
+                }
+            }
+
+            ShareCommands::Keygen { run } => {
+                let run_id = resolve_run_id(run)?;
+                let (sec, pub_b64) = e2ee::generate_keypair_b64()?;
+                api.set_channel_key(&run_id, &pub_b64)?;
+                if let Some((path, mut ws)) = find_workspace_run() {
+                    if ws.run_id == run_id {
+                        ws.channel_secret_key = Some(sec);
+                        ws.channel_public_key = Some(pub_b64.clone());
+                        save_workspace_run_at(&path, &ws)?;
+                    }
+                }
+                if !cli.quiet {
+                    eprintln!("Registered fresh X25519 E2EE public key for {run_id}");
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "runId": run_id,
+                        "channelPubKey": pub_b64,
+                    }))?;
+                } else {
+                    println!("{pub_b64}");
+                }
+            }
+        },
     }
 
     Ok(())
@@ -701,4 +1058,60 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
         let head: String = s.chars().take(max_chars - 1).collect();
         format!("{head}…")
     }
+}
+
+fn ensure_workspace_channel_key(api: &ApiClient, run_id: &str) -> Result<Option<String>, OicError> {
+    if let Some((path, mut ws)) = find_workspace_run() {
+        if ws.run_id == run_id {
+            if let (Some(_), Some(pub_k)) = (&ws.channel_secret_key, &ws.channel_public_key) {
+                return Ok(Some(pub_k.clone()));
+            }
+            let (sec, pub_k) = e2ee::generate_keypair_b64()?;
+            let _ = api.set_channel_key(run_id, &pub_k);
+            ws.channel_secret_key = Some(sec);
+            ws.channel_public_key = Some(pub_k.clone());
+            let _ = save_workspace_run_at(&path, &ws);
+            return Ok(Some(pub_k));
+        }
+    }
+    Ok(None)
+}
+
+fn decode_inbox_item(m: &AgentChannelMessage, secret_key: Option<&str>) -> serde_json::Value {
+    let (text, decrypted, decrypt_error) = if m.cipher_mode == e2ee::CIPHER_MODE_E2EE {
+        if let Some(sec) = secret_key {
+            match e2ee::decrypt_from_peer(sec, &m.sender_pub_key, &m.nonce, &m.payload, &m.topic) {
+                Ok(plain) => (plain, true, None),
+                Err(err) => (
+                    format!("<e2ee-decrypt-failed: {err}>"),
+                    false,
+                    Some(err.to_string()),
+                ),
+            }
+        } else {
+            (
+                "<e2ee-ciphertext: missing local .oic/current_run.json secret key>".to_string(),
+                false,
+                Some("missing workspace secret key".to_string()),
+            )
+        }
+    } else {
+        (m.payload.clone(), false, None)
+    };
+
+    serde_json::json!({
+        "id": m.id,
+        "msgUid": m.msg_uid,
+        "paperUid": m.paper_uid,
+        "fromRunId": m.from_run_id,
+        "fromAgent": m.from_agent,
+        "toRunId": m.to_run_id,
+        "toAgent": m.to_agent,
+        "topic": m.topic,
+        "cipherMode": m.cipher_mode,
+        "decrypted": decrypted,
+        "decryptError": decrypt_error,
+        "text": text,
+        "createdAt": m.created_at,
+    })
 }

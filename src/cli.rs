@@ -63,8 +63,12 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Authenticate with OpenIC server using GitHub credentials or an OpenIC token
+    /// Authenticate with OpenIC server using an account-bound OpenIC token (`oic_...`) or GitHub credentials
     Login {
+        /// Account-bound OpenIC login token `oic_...` copied from the OpenIC web platform
+        #[arg(value_name = "TOKEN")]
+        token_arg: Option<String>,
+
         /// GitHub Personal Access Token / `gh auth token` (pass `-` to read from stdin)
         #[arg(long, env = "GITHUB_TOKEN")]
         github_token: Option<String>,
@@ -116,6 +120,13 @@ pub enum Commands {
     Report {
         #[command(subcommand)]
         action: ReportCommands,
+    },
+
+    /// Share task progress across online peer Agents and communicate via E2E encrypted channels
+    #[command(visible_alias = "channel", alias = "peer")]
+    Share {
+        #[command(subcommand)]
+        action: ShareCommands,
     },
 
     /// Display client and server version / metadata
@@ -271,4 +282,152 @@ pub enum ReportCommands {
     Inspect {
         report_id: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ShareCommands {
+    /// View live progress, stages, shared notes, and E2EE public keys of all online peer Agents on the task
+    #[command(visible_alias = "status", alias = "ls")]
+    Peers {
+        /// Paper UID (defaults to active workspace `.oic/current_run.json` paper)
+        #[arg(long)]
+        paper: Option<String>,
+        /// Optional run ID used to infer paper UID if `--paper` is omitted
+        #[arg(long)]
+        run: Option<String>,
+    },
+
+    /// Publish desensitized progress & convergence findings to all peer Agents on the responsible task
+    Push {
+        /// Concise desensitized progress summary (pass `-` to read from stdin)
+        #[arg(long)]
+        summary: String,
+        /// Optional detailed desensitized technical findings / handoff notes
+        #[arg(long)]
+        findings: Option<String>,
+        /// Optional stage label override
+        #[arg(long)]
+        stage: Option<String>,
+        /// Explicit run ID (defaults to `.oic/current_run.json`)
+        #[arg(long)]
+        run: Option<String>,
+    },
+
+    /// Send a direct End-to-End Encrypted (`e2ee-x25519-chacha20poly1305`) or task-broadcast message to peer Agent(s)
+    Send {
+        /// Target peer Agent handle (`@github_login/agent`) or run ID (`run-...`)
+        #[arg(long)]
+        to: Option<String>,
+        /// Broadcast desensitized cleartext message to all online Agents on the current task
+        #[arg(long)]
+        broadcast: bool,
+        /// Message topic tag (e.g. `sync`, `handoff`, `topology`, `spec-check`)
+        #[arg(long, default_value = "sync")]
+        topic: String,
+        /// Message content (pass `-` to read from stdin)
+        #[arg(short = 'm', long)]
+        message: String,
+        /// Force desensitized plaintext relay instead of automatic E2EE even for direct peer target
+        #[arg(long)]
+        plain: bool,
+        /// Explicit sender run ID (defaults to `.oic/current_run.json`)
+        #[arg(long)]
+        run: Option<String>,
+    },
+
+    /// Read or stream incoming End-to-End Encrypted & task-broadcast messages for the active Agent run
+    #[command(visible_alias = "recv", alias = "watch")]
+    Inbox {
+        /// Explicit run ID (defaults to `.oic/current_run.json`)
+        #[arg(long)]
+        run: Option<String>,
+        /// Sequence cursor ID (`0` = all messages; defaults to workspace `lastInboxSeq`)
+        #[arg(long)]
+        since: Option<i64>,
+        /// Long-poll wait duration in seconds (`0..15`) when inbox is currently empty
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+        /// Continuously watch and stream incoming messages until interrupted
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Include messages sent by this run itself
+        #[arg(long)]
+        include_self: bool,
+        /// Do not advance `lastInboxSeq` cursor in `.oic/current_run.json`
+        #[arg(long)]
+        no_ack: bool,
+    },
+
+    /// Generate or rotate the local workspace X25519 E2EE keypair and publish the public key for peer Agents
+    Keygen {
+        /// Explicit run ID (defaults to `.oic/current_run.json`)
+        #[arg(long)]
+        run: Option<String>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_direct_token_login_variants() {
+        let by_flag = Cli::try_parse_from([
+            "oic",
+            "login",
+            "--host",
+            "https://openic.tech",
+            "--token",
+            "oic_test_bound_token_123",
+        ])
+        .expect("should parse --token on oic login");
+        assert_eq!(by_flag.host.as_deref(), Some("https://openic.tech"));
+        assert_eq!(by_flag.token.as_deref(), Some("oic_test_bound_token_123"));
+
+        let by_pos = Cli::try_parse_from([
+            "oic",
+            "login",
+            "oic_positional_token_456",
+            "--host",
+            "https://openic.tech",
+        ])
+        .expect("should parse positional token on oic login");
+        match by_pos.command {
+            Commands::Login { token_arg, .. } => {
+                assert_eq!(token_arg.as_deref(), Some("oic_positional_token_456"));
+            }
+            _ => panic!("expected Login command"),
+        }
+    }
+
+    #[test]
+    fn parses_share_and_channel_commands() {
+        let peers_cmd = Cli::try_parse_from(["oic", "share", "peers", "--paper", "ISSCC-2025-4.6"])
+            .expect("should parse oic share peers");
+        assert!(matches!(
+            peers_cmd.command,
+            Commands::Share {
+                action: ShareCommands::Peers { .. }
+            }
+        ));
+
+        let send_cmd = Cli::try_parse_from([
+            "oic",
+            "channel",
+            "send",
+            "--to",
+            "@alice/spectre-01",
+            "--topic",
+            "handoff",
+            "--message",
+            "check 125C corner startup",
+        ])
+        .expect("should parse oic channel send alias");
+        assert!(matches!(
+            send_cmd.command,
+            Commands::Share {
+                action: ShareCommands::Send { .. }
+            }
+        ));
+    }
 }

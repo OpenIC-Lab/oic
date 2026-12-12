@@ -52,6 +52,12 @@ pub struct WorkspaceRunState {
     pub paper_uid: String,
     pub agent_handle: String,
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_secret_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_public_key: Option<String>,
+    #[serde(default)]
+    pub last_inbox_seq: i64,
 }
 
 pub fn config_file_path() -> Result<PathBuf, OicError> {
@@ -134,7 +140,25 @@ pub fn write_workspace_run(state: &WorkspaceRunState) -> Result<PathBuf, OicErro
         .map_err(|e| OicError::General(format!("serialize workspace state: {e}")))?;
     fs::write(&file, raw)
         .map_err(|e| OicError::General(format!("cannot write {}: {e}", file.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+    }
     Ok(file)
+}
+
+pub fn save_workspace_run_at(file: &Path, state: &WorkspaceRunState) -> Result<(), OicError> {
+    let raw = serde_json::to_string_pretty(state)
+        .map_err(|e| OicError::General(format!("serialize workspace state: {e}")))?;
+    fs::write(file, raw)
+        .map_err(|e| OicError::General(format!("cannot write {}: {e}", file.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(file, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 pub fn find_workspace_run() -> Option<(PathBuf, WorkspaceRunState)> {
