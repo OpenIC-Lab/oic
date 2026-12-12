@@ -10,7 +10,8 @@ use serde_json::json;
 
 use crate::models::{
     AgentAttempt, AgentChannelMessage, ChannelInboxResponse, DesignReport, OicError, PaperDie,
-    PaperDifficulty, PeerShareNote, SiteMeta, TaskPeersSnapshot, UserProfile, Violation,
+    PaperDifficulty, PaperSquadPlan, PeerShareNote, SiteMeta, TaskPeersSnapshot, UserProfile,
+    Violation,
 };
 
 const FLOW_HEADER_NAME: &str = "X-OpenIC-Flow";
@@ -317,12 +318,14 @@ impl ApiClient {
         harness: Option<&str>,
         model: Option<&str>,
         channel_pub_key: Option<&str>,
+        track_mode: &str,
     ) -> Result<AgentAttempt, OicError> {
         #[derive(Deserialize)]
         struct Resp {
             attempt: AgentAttempt,
         }
         let auth = self.auth_header()?;
+        let is_fork = track_mode.eq_ignore_ascii_case("fork");
         let resp = self
             .http
             .post(self.url("/api/v1/runs"))
@@ -333,11 +336,46 @@ impl ApiClient {
                 "harness": harness.unwrap_or("oic CLI"),
                 "model": model.unwrap_or(""),
                 "channelPubKey": channel_pub_key.unwrap_or(""),
+                "trackMode": if is_fork { "fork" } else { "upstream" },
+                "fork": is_fork,
             }))
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
         let r: Resp = Self::decode_response(resp)?;
         Ok(r.attempt)
+    }
+
+    pub fn get_paper_plan(&self, paper_uid: &str) -> Result<PaperSquadPlan, OicError> {
+        let req = if let Ok(auth) = self.auth_header() {
+            self.http
+                .get(self.url(&format!("/api/v1/papers/{paper_uid}/plan")))
+                .header("Authorization", auth)
+        } else {
+            self.attach_flow_only(self.http.get(self.url(&format!("/api/v1/papers/{paper_uid}/plan"))))?
+        };
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn mutate_paper_plan(
+        &self,
+        paper_uid: &str,
+        payload: &serde_json::Value,
+    ) -> Result<PaperSquadPlan, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            plan: PaperSquadPlan,
+        }
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/papers/{paper_uid}/plan")))
+            .header("Authorization", auth)
+            .json(payload)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok(r.plan)
     }
 
     pub fn push_hook(

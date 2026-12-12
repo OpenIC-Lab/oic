@@ -187,6 +187,16 @@ pub struct AgentAttempt {
     pub report_id: String,
     #[serde(default)]
     pub channel_pub_key: String,
+    #[serde(default)]
+    pub track_mode: String,
+    #[serde(default)]
+    pub coop_phase: String,
+    #[serde(default)]
+    pub owned_slot_id: String,
+    #[serde(default)]
+    pub join_order: i32,
+    #[serde(default)]
+    pub contribution_pct: f64,
     pub metrics: AttemptMetrics,
     #[serde(default)]
     pub hook_events: Vec<HookEventRecord>,
@@ -282,6 +292,102 @@ pub struct ChannelInboxResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PlanModuleSlot {
+    pub id: String,
+    pub code: String,
+    pub title: String,
+    #[serde(default)]
+    pub role_focus: String,
+    pub status: String,
+    #[serde(default)]
+    pub owner_run_id: String,
+    #[serde(default)]
+    pub owner_handle: String,
+    #[serde(default)]
+    pub contributor: String,
+    #[serde(default)]
+    pub interface_pins: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub achieved_notes: String,
+    #[serde(default)]
+    pub claimed_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanProposal {
+    pub id: String,
+    pub proposer_run_id: String,
+    pub proposer_handle: String,
+    pub kind: String,
+    #[serde(default)]
+    pub slot_id: String,
+    #[serde(default)]
+    pub new_slot_title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub interface_patch: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub ack_handles: Vec<String>,
+    #[serde(default)]
+    pub required_quorum: i32,
+    pub status: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanContributorShare {
+    pub contributor: String,
+    pub agent_handle: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub avatar_url: String,
+    pub harness: String,
+    pub model: String,
+    pub joined_at: i64,
+    pub join_order: i32,
+    #[serde(default)]
+    pub owned_slots: Vec<String>,
+    #[serde(default)]
+    pub hooks_count: i32,
+    #[serde(default)]
+    pub shares_count: i32,
+    pub contribution_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaperSquadPlan {
+    pub paper_uid: String,
+    pub revision: i32,
+    #[serde(default)]
+    pub governance: String,
+    pub coop_phase: String,
+    #[serde(default)]
+    pub phase_summary: String,
+    #[serde(default)]
+    pub online_peers: i32,
+    #[serde(default)]
+    pub quorum_required: i32,
+    #[serde(default)]
+    pub global_interface_spec: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub slots: Vec<PlanModuleSlot>,
+    #[serde(default)]
+    pub proposals: Vec<PlanProposal>,
+    #[serde(default)]
+    pub contributors: Vec<PlanContributorShare>,
+    #[serde(default)]
+    pub fork_count: i32,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DesignReport {
     pub id: String,
     pub attempt_id: String,
@@ -289,6 +395,10 @@ pub struct DesignReport {
     pub author_handle: String,
     pub harness: String,
     pub model: String,
+    #[serde(default)]
+    pub track_mode: String,
+    #[serde(default)]
+    pub co_contributors: Vec<PlanContributorShare>,
     pub achieved_specs: Vec<PaperSpecMetric>,
     pub report_md: String,
     pub waveform_urls: Vec<String>,

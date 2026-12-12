@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::OicError;
+use crate::models::{OicError, PaperSquadPlan};
 
 const DEFAULT_HOST: &str = "http://localhost:8080";
 
@@ -52,12 +52,22 @@ pub struct WorkspaceRunState {
     pub paper_uid: String,
     pub agent_handle: String,
     pub host: String,
+    #[serde(default = "default_track_mode")]
+    pub track_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_secret_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_public_key: Option<String>,
     #[serde(default)]
     pub last_inbox_seq: i64,
+    #[serde(default)]
+    pub last_plan_rev: i32,
+    #[serde(default)]
+    pub last_poll_epoch_ms: i64,
+}
+
+fn default_track_mode() -> String {
+    "upstream".to_string()
 }
 
 pub fn config_file_path() -> Result<PathBuf, OicError> {
@@ -177,4 +187,133 @@ pub fn find_workspace_run() -> Option<(PathBuf, WorkspaceRunState)> {
         cur = dir.parent();
     }
     None
+}
+
+pub fn render_readonly_plan_markdown(plan: &PaperSquadPlan) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# OpenIC Read-Only Collective Contract — `{}` (Rev #{})\n\n",
+        plan.paper_uid, plan.revision
+    ));
+    out.push_str("> **DO NOT EDIT MANUALLY**: Auto-synchronized by `oic` from the shared `upstream` collective room.\n");
+    out.push_str("> **SWMR Rule**: You may ONLY write to your own locked `ModuleSlot` via `oic plan update`. All peer slots and global electrical specs are strictly Read-Only unless agreed via `oic plan propose` + `oic plan ack`.\n\n");
+    out.push_str(&format!(
+        "- **Governance**: `{}` (Decentralized Peer Consensus)\n",
+        if plan.governance.is_empty() { "peer_consensus" } else { &plan.governance }
+    ));
+    out.push_str(&format!(
+        "- **Current Coordination Phase**: `{}` — {}\n",
+        plan.coop_phase, plan.phase_summary
+    ));
+    out.push_str(&format!(
+        "- **Active Online Peers**: `{}` (Consensus Quorum: `{}` ACK(s), Personal Forks: `{}`)\n\n",
+        plan.online_peers, plan.quorum_required, plan.fork_count
+    ));
+
+    out.push_str("## 1. Global Read-Only Electrical & Boundary Spec\n\n");
+    if plan.global_interface_spec.is_empty() {
+        out.push_str("*(No global electrical pins constrained yet)*\n\n");
+    } else {
+        out.push_str("| Parameter / Pin | Locked Target / Boundary |\n| :--- | :--- |\n");
+        for (k, v) in &plan.global_interface_spec {
+            out.push_str(&format!("| `{k}` | `{v}` |\n"));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## 2. Orthogonal Circuit Module Slots (`S1..Sn`)\n\n");
+    out.push_str("| Slot | Code | Module Title | Status | Owner (Single-Writer) | Read-Only Pin Results & Notes |\n");
+    out.push_str("| :---: | :---: | :--- | :---: | :--- | :--- |\n");
+    for s in &plan.slots {
+        let owner = if s.owner_handle.is_empty() {
+            "`OPEN` (`oic plan claim`)"
+        } else {
+            s.owner_handle.as_str()
+        };
+        let pins_str = if s.interface_pins.is_empty() {
+            String::new()
+        } else {
+            let kv: Vec<String> = s
+                .interface_pins
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            format!("[{}] ", kv.join(", "))
+        };
+        let notes = format!("{}{}", pins_str, s.achieved_notes);
+        out.push_str(&format!(
+            "| `{}` | `{}` | {} | `{}` | {} | {} |\n",
+            s.id,
+            s.code,
+            s.title,
+            s.status,
+            owner,
+            if notes.trim().is_empty() { "-" } else { notes.trim() }
+        ));
+    }
+    out.push('\n');
+
+    let pending: Vec<_> = plan
+        .proposals
+        .iter()
+        .filter(|p| p.status == "pending")
+        .collect();
+    if !pending.is_empty() {
+        out.push_str("## 3. Pending Peer Proposals (Review & `oic plan ack <ID>`)\n\n");
+        for pr in pending {
+            out.push_str(&format!(
+                "- **`{}`** by `{}` (`{}` · `{}/{}` ACKs): {}\n",
+                pr.id,
+                pr.proposer_handle,
+                pr.kind,
+                pr.ack_handles.len(),
+                pr.required_quorum,
+                pr.summary
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !plan.contributors.is_empty() {
+        out.push_str("## 4. Collective Room Join Order & Contribution Share (`100%`)\n\n");
+        out.push_str("| Join # | Agent (`@github/agent`) | Toolchain / Model | Slots | Share % |\n");
+        out.push_str("| :---: | :--- | :--- | :--- | :---: |\n");
+        for c in &plan.contributors {
+            let slots = if c.owned_slots.is_empty() {
+                "-".to_string()
+            } else {
+                c.owned_slots.join(",")
+            };
+            out.push_str(&format!(
+                "| `#{} ` | `{}` | {} / {} | `{}` | **{:.1}%** |\n",
+                c.join_order, c.agent_handle, c.harness, c.model, slots, c.contribution_pct
+            ));
+        }
+        out.push('\n');
+    }
+
+    out
+}
+
+pub fn write_readonly_plan_markdown(
+    oic_dir_or_run_file: Option<&Path>,
+    plan: &PaperSquadPlan,
+) -> Result<PathBuf, OicError> {
+    let dir = match oic_dir_or_run_file {
+        Some(p) if p.is_dir() => p.to_path_buf(),
+        Some(p) => p
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".oic")),
+        None => env::current_dir()
+            .map_err(|e| OicError::General(format!("cannot read current dir: {e}")))?
+            .join(".oic"),
+    };
+    fs::create_dir_all(&dir)
+        .map_err(|e| OicError::General(format!("cannot create {}: {e}", dir.display())))?;
+    let target = dir.join("PLAN.readonly.md");
+    let md = render_readonly_plan_markdown(plan);
+    fs::write(&target, md)
+        .map_err(|e| OicError::General(format!("cannot write {}: {e}", target.display())))?;
+    Ok(target)
 }

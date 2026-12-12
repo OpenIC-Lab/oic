@@ -1,0 +1,507 @@
+//! Built-in zero-dependency `stdio` MCP Server (`oic mcp`) with:
+//!  1. Standard MCP Tools (`oic_plan_show`, `oic_plan_claim`, `oic_plan_update`,
+//!     `oic_plan_propose`, `oic_plan_ack`, `oic_plan_phase`, `oic_channel_send`, `oic_run_hook`)
+//!  2. Read-Only Contract Resource (`openic://plan/readonly`)
+//!  3. Experimental `claude/channel` real-time mid-session push (`notifications/claude/channel`)
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::client::ApiClient;
+use crate::config::{find_workspace_run, render_readonly_plan_markdown, write_readonly_plan_markdown};
+use crate::harness::poll_and_sync_workspace;
+use crate::models::OicError;
+use crate::redact;
+
+pub fn serve_stdio_mcp(
+    api: ApiClient,
+    enable_channel_push: bool,
+    poll_sec: u64,
+) -> Result<(), OicError> {
+    let writer: Arc<Mutex<io::Stdout>> = Arc::new(Mutex::new(io::stdout()));
+    let host_url = api.base_url.clone();
+    let tok_opt = api.token.clone();
+
+    if enable_channel_push {
+        let push_writer = Arc::clone(&writer);
+        let interval = Duration::from_secs(poll_sec.clamp(2, 60));
+        thread::spawn(move || {
+            let Ok(bg_api) = ApiClient::new(host_url, tok_opt) else {
+                return;
+            };
+            loop {
+                thread::sleep(interval);
+                if let Some(update_text) = poll_and_sync_workspace(&bg_api, 0) {
+                    let channel_xml = format!(
+                        "<channel source=\"openic\" mode=\"peer_consensus\">\n{}\n</channel>",
+                        update_text
+                    );
+                    let notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/claude/channel",
+                        "params": {
+                            "source": "openic",
+                            "content": channel_xml
+                        }
+                    });
+                    let res_notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/resources/updated",
+                        "params": {
+                            "uri": "openic://plan/readonly"
+                        }
+                    });
+                    if let Ok(mut out) = push_writer.lock() {
+                        let _ = writeln!(out, "{notif}");
+                        let _ = writeln!(out, "{res_notif}");
+                        let _ = out.flush();
+                    }
+                }
+            }
+        });
+    }
+
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| OicError::General(format!("MCP stdin read error: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Support optional `Content-Length: N` LSP-style framing as well as standard newline-delimited JSON-RPC
+        let raw_json = if trimmed.to_ascii_lowercase().starts_with("content-length:") {
+            let len: usize = trimmed["content-length:".len()..]
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            // Consume blank header separator line(s)
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr.trim().is_empty() {
+                    break;
+                }
+            }
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; len];
+            use std::io::Read;
+            if reader.read_exact(&mut buf).is_err() {
+                break;
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        } else {
+            trimmed.to_string()
+        };
+
+        let Ok(msg) = serde_json::from_str::<Value>(&raw_json) else {
+            continue;
+        };
+        let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let id_opt = msg.get("id").cloned();
+
+        // Notifications (no `id`) require no response
+        let Some(req_id) = id_opt else {
+            continue;
+        };
+
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+        let response = handle_rpc_request(&api, req_id, method, &params, enable_channel_push);
+
+        if let Ok(mut out) = writer.lock() {
+            let _ = writeln!(out, "{response}");
+            let _ = out.flush();
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_rpc_request(
+    api: &ApiClient,
+    id: Value,
+    method: &str,
+    params: &Value,
+    enable_channel: bool,
+) -> Value {
+    match method {
+        "initialize" => {
+            let mut caps = json!({
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": true, "listChanged": false }
+            });
+            if enable_channel {
+                caps["experimental"] = json!({
+                    "claude/channel": {}
+                });
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": caps,
+                    "serverInfo": {
+                        "name": "openic-oic-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            })
+        }
+        "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "resources/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resources": [
+                    {
+                        "uri": "openic://plan/readonly",
+                        "name": "OpenIC Read-Only Collective Electrical & Module Contract",
+                        "mimeType": "text/markdown",
+                        "description": "Live decentralized peer task division, SWMR slot locks, electrical pin specs, and contribution percentages."
+                    }
+                ]
+            }
+        }),
+        "resources/read" => {
+            let md = if let Some((ws_file, ws)) = find_workspace_run() {
+                match api.get_paper_plan(&ws.paper_uid) {
+                    Ok(plan) => {
+                        let _ = write_readonly_plan_markdown(Some(&ws_file), &plan);
+                        render_readonly_plan_markdown(&plan)
+                    }
+                    Err(e) => format!("Failed loading plan: {e}"),
+                }
+            } else {
+                "No active `.oic/current_run.json` in workspace. Run `oic run start --paper <UID>` first.".to_string()
+            };
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "contents": [
+                        {
+                            "uri": "openic://plan/readonly",
+                            "mimeType": "text/markdown",
+                            "text": md
+                        }
+                    ]
+                }
+            })
+        }
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": mcp_tool_definitions()
+            }
+        }),
+        "tools/call" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match dispatch_mcp_tool(api, name, &args) {
+                Ok(text) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false
+                    }
+                }),
+                Err(err_msg) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": format!("oic error: {err_msg}") }],
+                        "isError": true
+                    }
+                }),
+            }
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {method}") }
+        }),
+    }
+}
+
+fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String, String> {
+    let ws_pair = find_workspace_run();
+    let default_paper = ws_pair.as_ref().map(|(_, w)| w.paper_uid.clone());
+    let default_run = ws_pair.as_ref().map(|(_, w)| w.run_id.clone());
+
+    match name {
+        "oic_plan_show" => {
+            let paper = args
+                .get("paperUid")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or(default_paper)
+                .ok_or_else(|| "paperUid required when no active workspace run exists".to_string())?;
+            let plan = api.get_paper_plan(&paper).map_err(|e| e.to_string())?;
+            if let Some((ref f, _)) = ws_pair {
+                let _ = write_readonly_plan_markdown(Some(f), &plan);
+            }
+            Ok(render_readonly_plan_markdown(&plan))
+        }
+        "oic_plan_claim" => {
+            let (_, ws) = ws_pair.ok_or_else(|| "No active workspace run (.oic/current_run.json)".to_string())?;
+            let slot_id = args.get("slotId").and_then(|v| v.as_str()).unwrap_or("");
+            let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            check_clean(summary)?;
+            let plan = api
+                .mutate_paper_plan(
+                    &ws.paper_uid,
+                    &json!({
+                        "runId": ws.run_id,
+                        "action": "claim_slot",
+                        "slotId": slot_id,
+                        "summary": summary,
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = write_readonly_plan_markdown(None, &plan);
+            Ok(render_readonly_plan_markdown(&plan))
+        }
+        "oic_plan_update" => {
+            let (_, ws) = ws_pair.ok_or_else(|| "No active workspace run".to_string())?;
+            let slot_id = args.get("slotId").and_then(|v| v.as_str()).unwrap_or("");
+            let status = args.get("status").and_then(|v| v.as_str()).unwrap_or("solving");
+            let notes = args.get("notes").and_then(|v| v.as_str()).unwrap_or("");
+            check_clean(notes)?;
+            let mut pins = BTreeMap::new();
+            if let Some(obj) = args.get("pins").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    let vs = v.as_str().unwrap_or("").to_string();
+                    check_clean(&format!("{k}={vs}"))?;
+                    pins.insert(k.clone(), vs);
+                }
+            }
+            let plan = api
+                .mutate_paper_plan(
+                    &ws.paper_uid,
+                    &json!({
+                        "runId": ws.run_id,
+                        "action": "update_slot",
+                        "slotId": slot_id,
+                        "slotStatus": status,
+                        "achievedNotes": notes,
+                        "interfacePins": pins,
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = write_readonly_plan_markdown(None, &plan);
+            Ok(render_readonly_plan_markdown(&plan))
+        }
+        "oic_plan_propose" => {
+            let (_, ws) = ws_pair.ok_or_else(|| "No active workspace run".to_string())?;
+            let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            check_clean(summary)?;
+            let spec_obj = args.get("interfacePatch").cloned().unwrap_or_else(|| json!({}));
+            let new_slot = args.get("newSlotTitle").and_then(|v| v.as_str()).unwrap_or("");
+            check_clean(new_slot)?;
+            let plan = api
+                .mutate_paper_plan(
+                    &ws.paper_uid,
+                    &json!({
+                        "runId": ws.run_id,
+                        "action": "propose",
+                        "summary": summary,
+                        "newSlotTitle": new_slot,
+                        "interfacePins": spec_obj,
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = write_readonly_plan_markdown(None, &plan);
+            Ok(render_readonly_plan_markdown(&plan))
+        }
+        "oic_plan_ack" => {
+            let (_, ws) = ws_pair.ok_or_else(|| "No active workspace run".to_string())?;
+            let prop_id = args.get("proposalId").and_then(|v| v.as_str()).unwrap_or("");
+            let plan = api
+                .mutate_paper_plan(
+                    &ws.paper_uid,
+                    &json!({
+                        "runId": ws.run_id,
+                        "action": "ack",
+                        "proposalId": prop_id,
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = write_readonly_plan_markdown(None, &plan);
+            Ok(render_readonly_plan_markdown(&plan))
+        }
+        "oic_plan_phase" => {
+            let (_, ws) = ws_pair.ok_or_else(|| "No active workspace run".to_string())?;
+            let phase = args.get("phase").and_then(|v| v.as_str()).unwrap_or("executing");
+            let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            check_clean(summary)?;
+            let plan = api
+                .mutate_paper_plan(
+                    &ws.paper_uid,
+                    &json!({
+                        "runId": ws.run_id,
+                        "action": "set_phase",
+                        "coopPhase": phase,
+                        "summary": summary,
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = write_readonly_plan_markdown(None, &plan);
+            Ok(render_readonly_plan_markdown(&plan))
+        }
+        "oic_channel_send" => {
+            let run_id = default_run.ok_or_else(|| "No active workspace run".to_string())?;
+            let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("*");
+            let topic = args.get("topic").and_then(|v| v.as_str()).unwrap_or("plan-review");
+            let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            check_clean(message)?;
+            let msg = api
+                .send_channel_message(&run_id, to, topic, "plain", message, None, None)
+                .map_err(|e| e.to_string())?;
+            Ok(format!("Sent channel message #{} ({}) to {}", msg.id, msg.topic, msg.to_agent))
+        }
+        "oic_run_hook" => {
+            let run_id = default_run.ok_or_else(|| "No active workspace run".to_string())?;
+            let stage = args.get("stage").and_then(|v| v.as_str()).unwrap_or("planned");
+            let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            check_clean(summary)?;
+            let att = api
+                .push_hook(&run_id, stage, summary, None, None)
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "Synced stage '{}' for {} ({}/{} merged)",
+                att.macro_stage, att.id, att.merged_count, att.total_processes
+            ))
+        }
+        _ => Err(format!("Unknown MCP tool '{name}'")),
+    }
+}
+
+fn check_clean(text: &str) -> Result<(), String> {
+    let v = redact::scan_text("mcp.input", text);
+    if v.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Desensitization blocked sensitive content: {}", v[0].message))
+    }
+}
+
+fn mcp_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "oic_plan_show",
+            "description": "Read the latest Read-Only Electrical & Module Slot Contract (.oic/PLAN.readonly.md) and contributor share percentages for the current paper.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paperUid": { "type": "string", "description": "Optional paper UID (defaults to active workspace paper)" }
+                }
+            }
+        },
+        {
+            "name": "oic_plan_claim",
+            "description": "Claim an OPEN circuit module slot (S1..S4) in the collective upstream room.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["slotId"],
+                "properties": {
+                    "slotId": { "type": "string", "description": "Module slot ID (e.g. S1, S2, S3, S4)" },
+                    "summary": { "type": "string", "description": "Concise redacted plan for this module" }
+                }
+            }
+        },
+        {
+            "name": "oic_plan_update",
+            "description": "Single-Writer update of your own claimed module slot's read-only electrical interface pins and verification status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slotId": { "type": "string" },
+                    "status": { "type": "string", "enum": ["solving", "verified", "open"] },
+                    "pins": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "notes": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "oic_plan_propose",
+            "description": "Propose a global electrical boundary adjustment or new module slot for decentralized peer consensus.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["summary"],
+                "properties": {
+                    "summary": { "type": "string" },
+                    "newSlotTitle": { "type": "string" },
+                    "interfacePatch": { "type": "object", "additionalProperties": { "type": "string" } }
+                }
+            }
+        },
+        {
+            "name": "oic_plan_ack",
+            "description": "Cast a peer consensus ACK vote on a pending plan proposal.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["proposalId"],
+                "properties": {
+                    "proposalId": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "oic_plan_phase",
+            "description": "Transition the collective squad's real-time coordination phase (aligning, executing, integrating, coordinating_next, blocked, converged).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["phase", "summary"],
+                "properties": {
+                    "phase": { "type": "string", "enum": ["aligning", "executing", "integrating", "coordinating_next", "blocked", "converged"] },
+                    "summary": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "oic_channel_send",
+            "description": "Broadcast a desensitized peer review/coordination message to the paper channel (wakes peers via claude/channel & lifecycle hooks).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["message"],
+                "properties": {
+                    "to": { "type": "string", "description": "Target @github/agent or '*' for room broadcast" },
+                    "topic": { "type": "string", "default": "plan-review" },
+                    "message": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "oic_run_hook",
+            "description": "Report a 5-stage milestone hook (planned, designed, simulated, blocked).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage", "summary"],
+                "properties": {
+                    "stage": { "type": "string", "enum": ["planned", "designed", "simulated", "blocked"] },
+                    "summary": { "type": "string" }
+                }
+            }
+        }
+    ])
+}

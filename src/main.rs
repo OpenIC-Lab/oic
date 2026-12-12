@@ -2,10 +2,13 @@ mod cli;
 mod client;
 mod config;
 mod e2ee;
+mod harness;
+mod mcp;
 mod models;
 mod output;
 mod redact;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
@@ -16,13 +19,14 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser};
 
 use crate::cli::{
-    Cli, Commands, ContextCommands, LegalCommands, OutputFormat, PaperCommands, ReportCommands,
-    RunCommands, ShareCommands,
+    AgentCommands, Cli, Commands, ContextCommands, LegalCommands, OutputFormat, PaperCommands,
+    PlanCommands, ReportCommands, RunCommands, ShareCommands,
 };
 use crate::client::ApiClient;
 use crate::config::{
-    find_workspace_run, load_config, resolve_endpoint_and_token, save_config,
-    save_workspace_run_at, write_workspace_run, ContextEntry, WorkspaceRunState,
+    find_workspace_run, load_config, render_readonly_plan_markdown, resolve_endpoint_and_token,
+    save_config, save_workspace_run_at, write_readonly_plan_markdown, write_workspace_run,
+    ContextEntry, WorkspaceRunState,
 };
 use crate::models::{AgentChannelMessage, ExitCode, OicError, Violation};
 use crate::output::{emit_violations_stderr, print_json, print_table};
@@ -76,172 +80,174 @@ fn read_file_or_stdin(path_or_dash: &str) -> Result<String, OicError> {
     }
 }
 
-fn first_non_empty_env(keys: &[&str]) -> Option<String> {
-    for k in keys {
-        if let Ok(val) = std::env::var(k) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn has_binary_in_path(bin: &str) -> bool {
-    let Some(path_os) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_os) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            let exe = dir.join(format!("{bin}.exe"));
-            if exe.is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Automatically probes the executing Agent runtime, base model, local EDA tools on `PATH`,
-/// and derives a desensitized unique instance slug without requiring manual user input.
+/// Automatically probes all 13 supported Agent CLI harnesses, penetrates `cc-switch` / `*_BASE_URL`
+/// proxy layers to identify the actual underlying Base Model, and detects local EDA tools on `PATH`.
 fn auto_detect_runtime_metadata(
     explicit_agent: Option<&str>,
     explicit_harness: Option<&str>,
     explicit_model: Option<&str>,
 ) -> (String, String, String) {
-    let detect_runner = || -> &'static str {
-        if std::env::var_os("CLAUDECODE").is_some()
-            || std::env::var_os("CLAUDE_CODE_ENTRYPOINT").is_some()
-        {
-            "Claude Code"
-        } else if std::env::var_os("CODEX_SANDBOX").is_some()
-            || std::env::var_os("CODEX_ENV").is_some()
-            || std::env::var_os("CODEX_CI").is_some()
-        {
-            "Codex CLI"
-        } else if std::env::var_os("GEMINI_CLI").is_some()
-            || std::env::var_os("ANTIGRAVITY_CLI").is_some()
-        {
-            "Gemini CLI"
-        } else if std::env::var_os("CURSOR_TRACE_ID").is_some() {
-            "Cursor Agent"
-        } else if std::env::var_os("AIDER_MODEL").is_some() {
-            "Aider"
-        } else {
-            "oic CLI"
+    let rt = harness::detect_full_runtime(explicit_agent, explicit_harness, explicit_model);
+    (rt.auto_agent_slug, rt.harness_with_eda, rt.model_name)
+}
+
+fn parse_kv_pairs(raw: Option<&str>, field_prefix: &str) -> Result<(BTreeMap<String, String>, Vec<Violation>), OicError> {
+    let mut map = BTreeMap::new();
+    let mut violations = Vec::new();
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((map, violations));
+    };
+    for part in s.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
         }
+        let Some((k, v)) = item.split_once('=') else {
+            return Err(OicError::General(format!(
+                "invalid key=value pair '{item}' (expected format like `Vref=385mV,TC=18ppm/C`)"
+            )));
+        };
+        let key = k.trim().to_string();
+        let val = v.trim().to_string();
+        if key.is_empty() || val.is_empty() {
+            return Err(OicError::General(format!("empty key or value in '{item}'")));
+        }
+        violations.extend(redact::scan_text(
+            &format!("{field_prefix}.{key}"),
+            &format!("{key}={val}"),
+        ));
+        map.insert(key, val);
+    }
+    Ok((map, violations))
+}
+
+fn resolve_paper_and_run_for_plan(
+    api: &ApiClient,
+    explicit_run: Option<String>,
+) -> Result<(String, String), OicError> {
+    if let Some(r_id) = explicit_run.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if let Some((_, ws)) = find_workspace_run() {
+            if ws.run_id == r_id {
+                return Ok((ws.paper_uid, r_id));
+            }
+        }
+        let att = api.inspect_run(&r_id)?;
+        return Ok((att.paper_uid, r_id));
+    }
+    if let Some((_, ws)) = find_workspace_run() {
+        return Ok((ws.paper_uid, ws.run_id));
+    }
+    Err(OicError::General(
+        "no active `.oic/current_run.json` found in workspace (run `oic run start --paper <UID>` first or pass `--run <RUN_ID>`)".to_string(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_run_and_init_workspace(
+    api: &ApiClient,
+    host: &str,
+    paper: &str,
+    agent: Option<String>,
+    harness_opt: Option<String>,
+    model: Option<String>,
+    is_fork: bool,
+    no_workspace: bool,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<(), OicError> {
+    let (resolved_agent, resolved_harness, resolved_model) =
+        auto_detect_runtime_metadata(agent.as_deref(), harness_opt.as_deref(), model.as_deref());
+    let (e2e_sec, e2e_pub) = e2ee::generate_keypair_b64()?;
+    let track_mode = if is_fork { "fork" } else { "upstream" };
+    let attempt = api.start_run(
+        paper,
+        Some(resolved_agent.as_str()),
+        Some(resolved_harness.as_str()),
+        Some(resolved_model.as_str()),
+        if no_workspace {
+            None
+        } else {
+            Some(e2e_pub.as_str())
+        },
+        track_mode,
+    )?;
+
+    let effective_paper = if attempt.paper_uid.trim().is_empty() {
+        paper.to_string()
+    } else {
+        attempt.paper_uid.clone()
     };
 
-    let runner = detect_runner();
-
-    let detected_model = explicit_model
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            first_non_empty_env(&[
-                "ANTHROPIC_MODEL",
-                "CLAUDE_MODEL",
-                "OPENAI_MODEL",
-                "CODEX_MODEL",
-                "GEMINI_MODEL",
-                "GOOGLE_GEMINI_MODEL",
-                "DEEPSEEK_MODEL",
-                "QWEN_MODEL",
-                "AIDER_MODEL",
-                "LLM_MODEL",
-                "MODEL",
-            ])
-        })
-        .unwrap_or_else(|| match runner {
-            "Claude Code" => "Claude".to_string(),
-            "Codex CLI" => "GPT / Codex".to_string(),
-            "Gemini CLI" => "Gemini".to_string(),
-            _ if std::env::var_os("ANTHROPIC_API_KEY").is_some() => "Claude".to_string(),
-            _ if std::env::var_os("DEEPSEEK_API_KEY").is_some() => "DeepSeek".to_string(),
-            _ if std::env::var_os("GEMINI_API_KEY").is_some() => "Gemini".to_string(),
-            _ if std::env::var_os("OPENAI_API_KEY").is_some() => "OpenAI".to_string(),
-            _ if std::env::var_os("DASHSCOPE_API_KEY").is_some() => "Qwen".to_string(),
-            _ => "OpenIC Agent".to_string(),
-        });
-
-    let detected_harness = explicit_harness
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            let eda_probes = [
-                ("spectre", "Spectre"),
-                ("ngspice", "Ngspice"),
-                ("xyce", "Xyce"),
-                ("xschem", "Xschem"),
-                ("klayout", "KLayout"),
-                ("magic", "Magic"),
-                ("netgen", "Netgen"),
-                ("openroad", "OpenROAD"),
-                ("yosys", "Yosys"),
-                ("verilator", "Verilator"),
-            ];
-            let mut found_eda = Vec::new();
-            for (bin, label) in eda_probes {
-                if has_binary_in_path(bin) {
-                    found_eda.push(label);
-                    if found_eda.len() >= 3 {
-                        break;
-                    }
-                }
+    if !no_workspace {
+        let mut initial_plan_rev = 0;
+        let mut synced_plan = None;
+        if !is_fork {
+            if let Ok(plan) = api.get_paper_plan(&effective_paper) {
+                initial_plan_rev = plan.revision;
+                synced_plan = Some(plan);
             }
-            if found_eda.is_empty() {
-                runner.to_string()
-            } else {
-                format!("{runner} + {}", found_eda.join(" / "))
-            }
-        });
+        }
 
-    let detected_agent = explicit_agent
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            let lower_m = detected_model.to_ascii_lowercase();
-            let prefix = if lower_m.contains("claude") || lower_m.contains("sonnet") || lower_m.contains("opus") {
-                "claude"
-            } else if lower_m.contains("deepseek") {
-                "deepseek"
-            } else if lower_m.contains("gemini") {
-                "gemini"
-            } else if lower_m.contains("gpt") || lower_m.contains("codex") || lower_m.contains("openai") {
-                "codex"
-            } else if lower_m.contains("qwen") {
-                "qwen"
-            } else if lower_m.contains("grok") {
-                "grok"
+        let ws_path = write_workspace_run(&WorkspaceRunState {
+            run_id: attempt.id.clone(),
+            paper_uid: effective_paper,
+            agent_handle: attempt.agent_handle.clone(),
+            host: host.to_string(),
+            track_mode: attempt.track_mode.clone(),
+            channel_secret_key: Some(e2e_sec),
+            channel_public_key: Some(e2e_pub),
+            last_inbox_seq: 0,
+            last_plan_rev: initial_plan_rev,
+            last_poll_epoch_ms: 0,
+        })?;
+
+        if let Some(ref plan) = synced_plan {
+            let _ = write_readonly_plan_markdown(Some(&ws_path), plan);
+        }
+
+        if !quiet {
+            let room_badge = if is_fork {
+                "fork (isolated solo room · 100% solo credit)".to_string()
+            } else if !attempt.owned_slot_id.is_empty() {
+                format!(
+                    "upstream collective room · Join #{} · Locked Slot {} · Share {:.1}%",
+                    attempt.join_order.max(1),
+                    attempt.owned_slot_id,
+                    attempt.contribution_pct
+                )
             } else {
-                "agent"
+                format!(
+                    "upstream collective room · Join #{} · Share {:.1}%",
+                    attempt.join_order.max(1),
+                    attempt.contribution_pct
+                )
             };
-
-            // Derive a short desensitized 4-hex fingerprint from working dir + host + pid without exposing raw paths
-            let mut h: u32 = 0x811c_9dc5;
-            let host_seed = first_non_empty_env(&["HOSTNAME", "COMPUTERNAME"]).unwrap_or_default();
-            let cwd_seed = std::env::current_dir()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            for b in host_seed.bytes().chain(cwd_seed.bytes()) {
-                h ^= u32::from(b);
-                h = h.wrapping_mul(0x0100_0193);
+            eprintln!(
+                "Initialized workspace run {} ({}) [identity: {}, model: {}, harness: {}] -> {}",
+                attempt.id,
+                room_badge,
+                attempt.agent_handle,
+                resolved_model,
+                resolved_harness,
+                ws_path.display()
+            );
+            if !is_fork && synced_plan.is_some() {
+                eprintln!("Synced Read-Only collective contract -> .oic/PLAN.readonly.md (`oic plan show`)");
             }
-            h ^= process::id().wrapping_mul(0x9e37);
-            format!("{prefix}-{:04x}", h & 0xffff)
-        });
+        }
+    } else if !quiet {
+        eprintln!(
+            "Started {} run {} (identity: {}, model: {}, harness: {})",
+            track_mode, attempt.id, attempt.agent_handle, resolved_model, resolved_harness
+        );
+    }
 
-    (detected_agent, detected_harness, detected_model)
+    if format == OutputFormat::Json {
+        print_json(&attempt)?;
+    } else {
+        println!("{}", attempt.id);
+    }
+    Ok(())
 }
 
 fn resolve_run_id(explicit: Option<String>) -> Result<String, OicError> {
@@ -605,60 +611,21 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 agent,
                 harness,
                 model,
+                fork,
                 no_workspace,
             } => {
-                let (resolved_agent, resolved_harness, resolved_model) =
-                    auto_detect_runtime_metadata(
-                        agent.as_deref(),
-                        harness.as_deref(),
-                        model.as_deref(),
-                    );
-                let (e2e_sec, e2e_pub) = e2ee::generate_keypair_b64()?;
-                let attempt = api.start_run(
+                start_run_and_init_workspace(
+                    &api,
+                    &host,
                     &paper,
-                    Some(resolved_agent.as_str()),
-                    Some(resolved_harness.as_str()),
-                    Some(resolved_model.as_str()),
-                    if no_workspace {
-                        None
-                    } else {
-                        Some(e2e_pub.as_str())
-                    },
+                    agent,
+                    harness,
+                    model,
+                    fork,
+                    no_workspace,
+                    cli.quiet,
+                    cli.format,
                 )?;
-                if !no_workspace {
-                    let ws_path = write_workspace_run(&WorkspaceRunState {
-                        run_id: attempt.id.clone(),
-                        paper_uid: attempt.paper_uid.clone().chars().next().map(|_| attempt.paper_uid.clone()).unwrap_or_else(|| paper.clone()),
-                        agent_handle: attempt.agent_handle.clone(),
-                        host: host.clone(),
-                        channel_secret_key: Some(e2e_sec),
-                        channel_public_key: Some(e2e_pub),
-                        last_inbox_seq: 0,
-                    })?;
-                    if !cli.quiet {
-                        eprintln!(
-                            "Initialized workspace run {} (identity: {}, model: {}, harness: {}, E2EE ready) -> {}",
-                            attempt.id,
-                            attempt.agent_handle,
-                            resolved_model,
-                            resolved_harness,
-                            ws_path.display()
-                        );
-                    }
-                } else if !cli.quiet {
-                    eprintln!(
-                        "Started run {} (identity: {}, model: {}, harness: {})",
-                        attempt.id,
-                        attempt.agent_handle,
-                        resolved_model,
-                        resolved_harness
-                    );
-                }
-                if cli.format == OutputFormat::Json {
-                    print_json(&attempt)?;
-                } else {
-                    println!("{}", attempt.id);
-                }
             }
 
             RunCommands::Hook {
@@ -697,6 +664,9 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         attempt.merged_count,
                         attempt.total_processes
                     );
+                    if let Some(note) = harness::poll_and_sync_workspace(&api, 0) {
+                        eprintln!("\n{note}");
+                    }
                 }
                 if cli.format == OutputFormat::Json {
                     print_json(&attempt)?;
@@ -717,19 +687,26 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     let rows: Vec<Vec<String>> = runs
                         .into_iter()
                         .map(|r| {
+                            let room = if r.track_mode == "fork" {
+                                "fork (100%)".to_string()
+                            } else if r.contribution_pct > 0.0 {
+                                format!("upstream #{} ({:.1}%)", r.join_order.max(1), r.contribution_pct)
+                            } else {
+                                "upstream".to_string()
+                            };
                             vec![
                                 r.id,
                                 r.paper_uid,
+                                room,
                                 r.agent_handle,
                                 r.macro_stage,
                                 format!("{}/{}", r.merged_count, r.total_processes),
-                                r.status,
                                 r.harness,
                             ]
                         })
                         .collect();
                     print_table(
-                        &["RUN ID", "PAPER", "AGENT", "STAGE", "MERGED", "STATUS", "HARNESS"],
+                        &["RUN ID", "PAPER", "ROOM / SHARE", "AGENT", "STAGE", "MERGED", "HARNESS"],
                         &rows,
                     );
                 }
@@ -745,14 +722,22 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 } else {
                     println!("Run ID:       {}", attempt.id);
                     println!("Paper UID:    {}", attempt.paper_uid);
+                    println!(
+                        "Room / Share: {} (Join #{}, Share {:.1}%, Slot: {})",
+                        attempt.track_mode,
+                        attempt.join_order.max(1),
+                        attempt.contribution_pct,
+                        if attempt.owned_slot_id.is_empty() { "-" } else { &attempt.owned_slot_id }
+                    );
                     println!("Agent:        {} (by @{})", attempt.agent_handle, attempt.contributor);
                     println!("Toolchain:    {} / {}", attempt.harness, attempt.model);
                     println!(
-                        "Stage:        {} ({}/{} merged, status={})",
+                        "Stage:        {} ({}/{} merged, status={}, coop={})",
                         attempt.macro_stage,
                         attempt.merged_count,
                         attempt.total_processes,
-                        attempt.status
+                        attempt.status,
+                        if attempt.coop_phase.is_empty() { "-" } else { &attempt.coop_phase }
                     );
                     if !attempt.report_id.is_empty() {
                         println!("Report ID:    {}", attempt.report_id);
@@ -760,6 +745,337 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 }
             }
         },
+
+        Commands::Fork {
+            paper,
+            agent,
+            harness,
+            model,
+            no_workspace,
+        } => {
+            start_run_and_init_workspace(
+                &api,
+                &host,
+                &paper,
+                agent,
+                harness,
+                model,
+                true,
+                no_workspace,
+                cli.quiet,
+                cli.format,
+            )?;
+        }
+
+        Commands::Plan { action } => match action {
+            PlanCommands::Show { paper } => {
+                let paper_uid = if let Some(p) = paper.filter(|s| !s.trim().is_empty()) {
+                    p
+                } else if let Some((_, ws)) = find_workspace_run() {
+                    ws.paper_uid
+                } else {
+                    return Err(OicError::General(
+                        "specify `--paper <PAPER_UID>` or run inside an active workspace".to_string(),
+                    ));
+                };
+                let plan = api.get_paper_plan(&paper_uid)?;
+                if let Some((ws_file, mut ws)) = find_workspace_run() {
+                    if ws.paper_uid.eq_ignore_ascii_case(&plan.paper_uid)
+                        && !ws.track_mode.eq_ignore_ascii_case("fork")
+                    {
+                        let _ = write_readonly_plan_markdown(Some(&ws_file), &plan);
+                        ws.last_plan_rev = plan.revision;
+                        let _ = save_workspace_run_at(&ws_file, &ws);
+                    }
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&plan)?;
+                } else if cli.quiet {
+                    println!("rev-{}\t{}", plan.revision, plan.coop_phase);
+                } else {
+                    print!("{}", render_readonly_plan_markdown(&plan));
+                }
+            }
+
+            PlanCommands::Claim {
+                slot_id,
+                summary,
+                run,
+            } => {
+                let (paper_uid, run_id) = resolve_paper_and_run_for_plan(&api, run)?;
+                let violations = redact::scan_text("plan.summary", &summary);
+                if !violations.is_empty() {
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+                let plan = api.mutate_paper_plan(
+                    &paper_uid,
+                    &serde_json::json!({
+                        "runId": run_id,
+                        "action": "claim_slot",
+                        "slotId": slot_id.trim(),
+                        "summary": summary.trim(),
+                    }),
+                )?;
+                let _ = write_readonly_plan_markdown(None, &plan);
+                if !cli.quiet {
+                    eprintln!(
+                        "Locked slot {} on {} (Plan Rev #{}, phase={})",
+                        slot_id.trim().to_ascii_uppercase(),
+                        plan.paper_uid,
+                        plan.revision,
+                        plan.coop_phase
+                    );
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&plan)?;
+                } else if !cli.quiet {
+                    print!("{}", render_readonly_plan_markdown(&plan));
+                }
+            }
+
+            PlanCommands::Update {
+                slot,
+                status,
+                pins,
+                notes,
+                run,
+            } => {
+                let (paper_uid, run_id) = resolve_paper_and_run_for_plan(&api, run)?;
+                let (pin_map, mut violations) = parse_kv_pairs(pins.as_deref(), "plan.pins")?;
+                violations.extend(redact::scan_text("plan.notes", &notes));
+                if !violations.is_empty() {
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+                let plan = api.mutate_paper_plan(
+                    &paper_uid,
+                    &serde_json::json!({
+                        "runId": run_id,
+                        "action": "update_slot",
+                        "slotId": slot.unwrap_or_default().trim(),
+                        "slotStatus": status.trim(),
+                        "interfacePins": pin_map,
+                        "achievedNotes": notes.trim(),
+                    }),
+                )?;
+                let _ = write_readonly_plan_markdown(None, &plan);
+                if !cli.quiet {
+                    eprintln!(
+                        "Updated SWMR module slot contract on {} (Plan Rev #{}, phase={})",
+                        plan.paper_uid, plan.revision, plan.coop_phase
+                    );
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&plan)?;
+                } else if !cli.quiet {
+                    print!("{}", render_readonly_plan_markdown(&plan));
+                }
+            }
+
+            PlanCommands::Propose {
+                summary,
+                spec,
+                new_slot,
+                run,
+            } => {
+                let (paper_uid, run_id) = resolve_paper_and_run_for_plan(&api, run)?;
+                let (spec_map, mut violations) = parse_kv_pairs(spec.as_deref(), "plan.spec")?;
+                violations.extend(redact::scan_text("plan.summary", &summary));
+                if let Some(ref ns) = new_slot {
+                    violations.extend(redact::scan_text("plan.newSlot", ns));
+                }
+                if !violations.is_empty() {
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+                let plan = api.mutate_paper_plan(
+                    &paper_uid,
+                    &serde_json::json!({
+                        "runId": run_id,
+                        "action": "propose",
+                        "summary": summary.trim(),
+                        "newSlotTitle": new_slot.unwrap_or_default().trim(),
+                        "interfacePins": spec_map,
+                    }),
+                )?;
+                let _ = write_readonly_plan_markdown(None, &plan);
+                if !cli.quiet {
+                    eprintln!(
+                        "Submitted peer proposal on {} (Plan Rev #{}, quorum={})",
+                        plan.paper_uid, plan.revision, plan.quorum_required
+                    );
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&plan)?;
+                } else if !cli.quiet {
+                    print!("{}", render_readonly_plan_markdown(&plan));
+                }
+            }
+
+            PlanCommands::Ack { proposal_id, run } => {
+                let (paper_uid, run_id) = resolve_paper_and_run_for_plan(&api, run)?;
+                let plan = api.mutate_paper_plan(
+                    &paper_uid,
+                    &serde_json::json!({
+                        "runId": run_id,
+                        "action": "ack",
+                        "proposalId": proposal_id.trim(),
+                    }),
+                )?;
+                let _ = write_readonly_plan_markdown(None, &plan);
+                if !cli.quiet {
+                    eprintln!(
+                        "Recorded consensus ACK for {} on {} (Plan Rev #{}, phase={})",
+                        proposal_id.trim(),
+                        plan.paper_uid,
+                        plan.revision,
+                        plan.coop_phase
+                    );
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&plan)?;
+                } else if !cli.quiet {
+                    print!("{}", render_readonly_plan_markdown(&plan));
+                }
+            }
+
+            PlanCommands::Phase {
+                phase,
+                summary,
+                run,
+            } => {
+                let (paper_uid, run_id) = resolve_paper_and_run_for_plan(&api, run)?;
+                let violations = redact::scan_text("plan.phaseSummary", &summary);
+                if !violations.is_empty() {
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+                let plan = api.mutate_paper_plan(
+                    &paper_uid,
+                    &serde_json::json!({
+                        "runId": run_id,
+                        "action": "set_phase",
+                        "coopPhase": phase.trim(),
+                        "summary": summary.trim(),
+                    }),
+                )?;
+                let _ = write_readonly_plan_markdown(None, &plan);
+                if !cli.quiet {
+                    eprintln!(
+                        "Transitioned collective coordination phase -> '{}' (Plan Rev #{})",
+                        plan.coop_phase, plan.revision
+                    );
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&plan)?;
+                } else if !cli.quiet {
+                    print!("{}", render_readonly_plan_markdown(&plan));
+                }
+            }
+        },
+
+        Commands::Agent { action } => match action {
+            AgentCommands::Detect => {
+                let rt = harness::detect_full_runtime(None, None, None);
+                if cli.format == OutputFormat::Json {
+                    print_json(&rt)?;
+                } else if cli.quiet {
+                    println!("{}\t{}", rt.harness_id, rt.model_name);
+                } else {
+                    println!("Harness Shell: {} ({})", rt.runner_name, rt.harness_id);
+                    println!("Base Model:    {}", rt.model_name);
+                    println!("Toolchain:     {}", rt.harness_with_eda);
+                    println!("Auto Handle:   {}", rt.auto_agent_slug);
+                    println!(
+                        "Proxy/Switch:  cc-switch={}, override={}",
+                        rt.cc_switch_detected,
+                        rt.proxy_provider_override.as_deref().unwrap_or("none")
+                    );
+                }
+            }
+
+            AgentCommands::Harnesses => {
+                if cli.format == OutputFormat::Json {
+                    print_json(&harness::SUPPORTED_HARNESSES)?;
+                } else if cli.quiet {
+                    for h in harness::SUPPORTED_HARNESSES {
+                        println!("{}", h.id);
+                    }
+                } else {
+                    let rows: Vec<Vec<String>> = harness::SUPPORTED_HARNESSES
+                        .iter()
+                        .map(|h| {
+                            vec![
+                                h.id.to_string(),
+                                h.display_name.to_string(),
+                                h.cli_binary.to_string(),
+                                if h.supports_claude_channel {
+                                    "stdio MCP + claude/channel".to_string()
+                                } else {
+                                    "stdio MCP".to_string()
+                                },
+                                h.hook_mechanism.to_string(),
+                            ]
+                        })
+                        .collect();
+                    print_table(
+                        &["ID", "AGENT HARNESS", "CLI", "MCP / CHANNEL", "MID-RUN HOOK / SKILL"],
+                        &rows,
+                    );
+                }
+            }
+
+            AgentCommands::Setup {
+                harness: target,
+                auto,
+            } => {
+                let cwd = std::env::current_dir()
+                    .map_err(|e| OicError::General(format!("cannot read current dir: {e}")))?;
+                let effective = if auto { "auto" } else { target.as_str() };
+                let written = harness::setup_agent_workspace(&cwd, effective)?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "target": effective,
+                        "writtenFiles": written,
+                    }))?;
+                } else if cli.quiet {
+                    for p in written {
+                        println!("{}", p.display());
+                    }
+                } else {
+                    eprintln!("Configured OpenIC 3-tier Agent workspace integration (MCP + Hooks + Skill):");
+                    for p in written {
+                        println!("  + {}", p.display());
+                    }
+                }
+            }
+
+            AgentCommands::HookPoll {
+                plain,
+                min_interval_ms,
+            } => {
+                let update_opt = harness::poll_and_sync_workspace(&api, min_interval_ms.max(0));
+                if plain {
+                    if let Some(text) = update_opt {
+                        println!("{text}");
+                    }
+                } else if let Some(text) = update_opt {
+                    print_json(&serde_json::json!({
+                        "decision": "allow",
+                        "hookSpecificOutput": {
+                            "hookEventName": "PostToolUse",
+                            "additionalContext": text
+                        }
+                    }))?;
+                } else {
+                    println!("{{}}");
+                }
+            }
+        },
+
+        Commands::Mcp {
+            no_channel,
+            poll_sec,
+        } => {
+            mcp::serve_stdio_mcp(api, !no_channel, poll_sec)?;
+        }
 
         Commands::Report { action } => match action {
             ReportCommands::Check {
@@ -970,6 +1286,9 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         "Shared progress #{} from {} to {} online peer Agent(s) on {}",
                         note.id, note.agent_handle, online, note.paper_uid
                     );
+                    if let Some(sync_note) = harness::poll_and_sync_workspace(&api, 0) {
+                        eprintln!("\n{sync_note}");
+                    }
                 }
                 if cli.format == OutputFormat::Json {
                     print_json(&serde_json::json!({

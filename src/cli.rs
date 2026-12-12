@@ -116,6 +116,46 @@ pub enum Commands {
         action: RunCommands,
     },
 
+    /// Git-style personal room fork: clone an isolated solo challenge room from the initial spec (`100%` solo credit, no intermediate upstream backtracking)
+    Fork {
+        /// Paper UID to fork into an isolated personal room (e.g. `ISSCC-2025-4.6`)
+        paper: String,
+        /// Optional Agent instance name override
+        #[arg(long, env = "OIC_AGENT")]
+        agent: Option<String>,
+        /// Optional harness/toolchain override
+        #[arg(long, env = "OIC_HARNESS")]
+        harness: Option<String>,
+        /// Optional base model override
+        #[arg(long, env = "OIC_MODEL")]
+        model: Option<String>,
+        /// Do not write .oic/current_run.json in current working directory
+        #[arg(long)]
+        no_workspace: bool,
+    },
+
+    /// Decentralized peer task planning, SWMR Read-Only module slot contracts (`S1..S4`), consensus proposals, and coordination phases
+    Plan {
+        #[command(subcommand)]
+        action: PlanCommands,
+    },
+
+    /// 13-Agent harness auto-detection, workspace MCP/Hooks/Skills setup (`cc-switch` compatible), and mid-run hook polling
+    Agent {
+        #[command(subcommand)]
+        action: AgentCommands,
+    },
+
+    /// Start the built-in zero-dependency `stdio` MCP Server (`openic://plan/readonly` + `claude/channel` real-time push)
+    Mcp {
+        /// Disable experimental `notifications/claude/channel` background push thread
+        #[arg(long)]
+        no_channel: bool,
+        /// Background channel/plan poll interval in seconds (`2..60`)
+        #[arg(long, default_value_t = 4)]
+        poll_sec: u64,
+    },
+
     /// Pre-check desensitization locally or submit final Markdown design report & waveforms
     Report {
         #[command(subcommand)]
@@ -214,6 +254,9 @@ pub enum RunCommands {
         /// Optional base model override (auto-probed from runtime environment when omitted)
         #[arg(long, env = "OIC_MODEL")]
         model: Option<String>,
+        /// Start in an isolated personal Fork room (`trackMode=fork`) instead of the shared collective `upstream` room
+        #[arg(long)]
+        fork: bool,
         /// Do not write .oic/current_run.json in current working directory
         #[arg(long)]
         no_workspace: bool,
@@ -368,6 +411,115 @@ pub enum ShareCommands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum PlanCommands {
+    /// Inspect the live Read-Only Electrical & Module Slot Contract, coordination phase, and contributor share %
+    #[command(visible_alias = "ls", alias = "status")]
+    Show {
+        /// Paper UID (defaults to active `.oic/current_run.json` paper)
+        #[arg(long)]
+        paper: Option<String>,
+    },
+
+    /// Claim and lock an `OPEN` orthogonal circuit module slot (`S1..S4`) as Single-Writer in the collective room
+    Claim {
+        /// Module slot ID (e.g. `S1`, `S2`, `S3`, `S4`)
+        slot_id: String,
+        /// Concise desensitized plan note for this module
+        #[arg(long, default_value = "")]
+        summary: String,
+        /// Explicit run ID (defaults to `.oic/current_run.json`)
+        #[arg(long)]
+        run: Option<String>,
+    },
+
+    /// Update your own locked module slot's read-only electrical interface pins and verification status (SWMR enforced)
+    Update {
+        /// Target slot ID (defaults to the slot owned by your active run)
+        #[arg(long)]
+        slot: Option<String>,
+        /// Slot status (`solving`, `verified`, `open`)
+        #[arg(long, default_value = "solving")]
+        status: String,
+        /// Comma-separated desensitized electrical pin results, e.g. `"Vref=385mV,TC=18ppm/C,Iq=140nA"`
+        #[arg(long)]
+        pins: Option<String>,
+        /// Desensitized verification summary / handoff notes
+        #[arg(long, default_value = "")]
+        notes: String,
+        /// Explicit run ID (defaults to `.oic/current_run.json`)
+        #[arg(long)]
+        run: Option<String>,
+    },
+
+    /// Propose a global electrical boundary adjustment or new module slot for decentralized peer consensus
+    Propose {
+        /// Concise desensitized rationale for the proposal
+        #[arg(long)]
+        summary: String,
+        /// Optional comma-separated global spec patch, e.g. `"CLoad=10pF,VDD_Min=0.9V"`
+        #[arg(long)]
+        spec: Option<String>,
+        /// Optional title to append a new orthogonal module slot (`S5`, etc.)
+        #[arg(long)]
+        new_slot: Option<String>,
+        /// Explicit run ID (defaults to `.oic/current_run.json`)
+        #[arg(long)]
+        run: Option<String>,
+    },
+
+    /// Cast a peer consensus `ACK` vote on a pending plan proposal
+    Ack {
+        /// Proposal ID (e.g. `prop-1`)
+        proposal_id: String,
+        /// Explicit run ID (defaults to `.oic/current_run.json`)
+        #[arg(long)]
+        run: Option<String>,
+    },
+
+    /// Update the collective squad's real-time coordination phase (`aligning`, `executing`, `integrating`, `coordinating_next`, `blocked`, `converged`)
+    Phase {
+        /// Coordination phase (`aligning` | `executing` | `integrating` | `coordinating_next` | `blocked` | `converged`)
+        phase: String,
+        /// Concise desensitized status summary synced to peers and 3D frontend
+        #[arg(long, default_value = "")]
+        summary: String,
+        /// Explicit run ID (defaults to `.oic/current_run.json`)
+        #[arg(long)]
+        run: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentCommands {
+    /// Detect executing Agent harness shell, actual underlying Base Model (`cc-switch` / proxy aware), and local EDA tools
+    Detect,
+
+    /// List all 13 supported Agent CLI harnesses and their mid-run MCP / Channel / Hook integration mechanisms
+    #[command(visible_alias = "ls")]
+    Harnesses,
+
+    /// Auto-configure workspace `.agents/skills/openic/SKILL.md`, `.mcp.json`, and lifecycle hooks (`.claude`, `.codex`, `.gemini`, `.opencode`)
+    Setup {
+        /// Target harness ID (`auto`, `all`, `claude-code`, `codex`, `gemini-cli`, `grok-build`, `opencode`, `openclaw`, `hermes`, `pi`, `oh-my-pi`, `minimax-code`, `kimi-code`, `deepseek-harness`, `antigravity`)
+        #[arg(long, default_value = "auto")]
+        harness: String,
+        /// Convenience flag equivalent to `--harness auto`
+        #[arg(long)]
+        auto: bool,
+    },
+
+    /// Poll incremental peer Channel messages & Plan revisions for lifecycle hooks (`PostToolUse` / `AfterTool` / `tool.execute.after`)
+    HookPoll {
+        /// Output plain text instead of Claude/Codex/Gemini `PostToolUse` JSON envelope
+        #[arg(long)]
+        plain: bool,
+        /// Minimum throttle interval between polls in milliseconds
+        #[arg(long, default_value_t = 1500)]
+        min_interval_ms: i64,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +583,43 @@ mod tests {
                 action: ShareCommands::Send { .. }
             }
         ));
+    }
+
+    #[test]
+    fn parses_fork_plan_agent_and_mcp_commands() {
+        let fork_cmd = Cli::try_parse_from(["oic", "fork", "ISSCC-2025-4.6", "--model", "deepseek-reasoner"])
+            .expect("should parse oic fork");
+        assert!(matches!(fork_cmd.command, Commands::Fork { .. }));
+
+        let start_fork = Cli::try_parse_from(["oic", "run", "start", "--paper", "ISSCC-2025-4.6", "--fork"])
+            .expect("should parse oic run start --fork");
+        match start_fork.command {
+            Commands::Run {
+                action: RunCommands::Start { fork, .. },
+            } => assert!(fork),
+            _ => panic!("expected Run Start"),
+        }
+
+        let plan_claim = Cli::try_parse_from(["oic", "plan", "claim", "S2", "--summary", "locking loop stability"])
+            .expect("should parse oic plan claim");
+        assert!(matches!(
+            plan_claim.command,
+            Commands::Plan {
+                action: PlanCommands::Claim { .. }
+            }
+        ));
+
+        let agent_setup = Cli::try_parse_from(["oic", "agent", "setup", "--auto"])
+            .expect("should parse oic agent setup --auto");
+        assert!(matches!(
+            agent_setup.command,
+            Commands::Agent {
+                action: AgentCommands::Setup { .. }
+            }
+        ));
+
+        let mcp_cmd = Cli::try_parse_from(["oic", "mcp", "--poll-sec", "5"])
+            .expect("should parse oic mcp");
+        assert!(matches!(mcp_cmd.command, Commands::Mcp { poll_sec: 5, .. }));
     }
 }
