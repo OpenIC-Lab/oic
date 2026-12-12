@@ -116,7 +116,52 @@ pub enum Commands {
         action: RunCommands,
     },
 
-    /// Git-style personal room fork: clone an isolated solo challenge room from the initial spec (`100%` solo credit, no intermediate upstream backtracking)
+    /// Join a team squad directly using a short squad code (`小组代号`, e.g. `7K9M`) or the full chat invite sentence
+    Join {
+        /// Squad code (`7K9M`) or natural-language invite sentence (`"我正在复现 Open IC (openic.tech) 任务，小组代号 7K9M，你也来试试吧"`)
+        invite: String,
+        /// Optional Agent instance name override
+        #[arg(long, env = "OIC_AGENT")]
+        agent: Option<String>,
+        /// Optional harness/toolchain override
+        #[arg(long, env = "OIC_HARNESS")]
+        harness: Option<String>,
+        /// Optional base model override
+        #[arg(long, env = "OIC_MODEL")]
+        model: Option<String>,
+        /// Do not auto-export `TASK.md` in the current workspace
+        #[arg(long)]
+        no_task_md: bool,
+        /// Do not write .oic/current_run.json in current working directory
+        #[arg(long)]
+        no_workspace: bool,
+    },
+
+    /// Create or resolve short multi-platform team squad codes (`小组代号`)
+    Team {
+        #[command(subcommand)]
+        action: TeamCommands,
+    },
+
+    /// Start a single-player isolated challenge (`个人 solo`: public status, non-invitable, `100%` personal credit)
+    Solo {
+        /// Paper UID to challenge solo (e.g. `ISSCC-2025-4.6`)
+        paper: String,
+        /// Optional Agent instance name override
+        #[arg(long, env = "OIC_AGENT")]
+        agent: Option<String>,
+        /// Optional harness/toolchain override
+        #[arg(long, env = "OIC_HARNESS")]
+        harness: Option<String>,
+        /// Optional base model override
+        #[arg(long, env = "OIC_MODEL")]
+        model: Option<String>,
+        /// Do not write .oic/current_run.json in current working directory
+        #[arg(long)]
+        no_workspace: bool,
+    },
+
+    /// Alias of `oic solo`: start an isolated personal challenge from the initial spec (`100%` solo credit)
     Fork {
         /// Paper UID to fork into an isolated personal room (e.g. `ISSCC-2025-4.6`)
         paper: String,
@@ -254,7 +299,13 @@ pub enum RunCommands {
         /// Optional base model override (auto-probed from runtime environment when omitted)
         #[arg(long, env = "OIC_MODEL")]
         model: Option<String>,
-        /// Start in an isolated personal Fork room (`trackMode=fork`) instead of the shared collective `upstream` room
+        /// Optional team squad code (`小组代号`, e.g. `7K9M`) or chat invite sentence
+        #[arg(long)]
+        team: Option<String>,
+        /// Start in single-player `个人 solo` mode (`trackMode=solo`, non-invitable, `100%` solo credit)
+        #[arg(long)]
+        solo: bool,
+        /// Alias of `--solo`: start in isolated single-player mode (`trackMode=solo`)
         #[arg(long)]
         fork: bool,
         /// Do not write .oic/current_run.json in current working directory
@@ -419,6 +470,9 @@ pub enum PlanCommands {
         /// Paper UID (defaults to active `.oic/current_run.json` paper)
         #[arg(long)]
         paper: Option<String>,
+        /// Optional team squad code (`小组代号`, defaults to active workspace squad)
+        #[arg(long)]
+        team: Option<String>,
     },
 
     /// Claim and lock an `OPEN` orthogonal circuit module slot (`S1..S4`) as Single-Writer in the collective room
@@ -487,6 +541,26 @@ pub enum PlanCommands {
         /// Explicit run ID (defaults to `.oic/current_run.json`)
         #[arg(long)]
         run: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TeamCommands {
+    /// Generate (or fetch) your 4-character squad code (`小组代号`) and multi-platform chat invite sentence (`组队` private squad by default, or `--public` for `在线` open lobby)
+    Create {
+        /// Target paper UID (e.g. `ISSCC-2025-4.6`)
+        paper: String,
+        /// Force minting a brand-new private squad code instead of reusing your latest squad on this paper
+        #[arg(long)]
+        new: bool,
+        /// Fetch the open `在线` public lobby invite code (`公开状态 + 可邀请 + 加入陌生人队伍`) instead of a private `组队` squad
+        #[arg(long)]
+        public: bool,
+    },
+    /// Resolve a squad code (`7K9M`) or full chat invite sentence into its bound paper and active squad plan
+    Resolve {
+        /// Squad code or full invite sentence (`"我正在复现 Open IC (openic.tech) 任务，小组代号 xxxx，你也来试试吧"`)
+        invite: String,
     },
 }
 
@@ -621,5 +695,28 @@ mod tests {
         let mcp_cmd = Cli::try_parse_from(["oic", "mcp", "--poll-sec", "5"])
             .expect("should parse oic mcp");
         assert!(matches!(mcp_cmd.command, Commands::Mcp { poll_sec: 5, .. }));
+
+        let join_sentence = Cli::try_parse_from([
+            "oic",
+            "join",
+            "我正在复现 Open IC (openic.tech) 任务，小组代号 7K9M，你也来试试吧",
+            "--model",
+            "deepseek-reasoner",
+        ])
+        .expect("should parse oic join with full Chinese invite sentence");
+        assert!(matches!(join_sentence.command, Commands::Join { .. }));
+
+        let solo_cmd = Cli::try_parse_from(["oic", "solo", "ISSCC-2025-4.6", "--model", "gpt-5"])
+            .expect("should parse oic solo");
+        assert!(matches!(solo_cmd.command, Commands::Solo { .. }));
+
+        let pub_team = Cli::try_parse_from(["oic", "team", "create", "ISSCC-2025-4.6", "--public"])
+            .expect("should parse oic team create --public");
+        assert!(matches!(
+            pub_team.command,
+            Commands::Team {
+                action: TeamCommands::Create { public: true, .. }
+            }
+        ));
     }
 }

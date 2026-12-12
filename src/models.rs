@@ -190,6 +190,10 @@ pub struct AgentAttempt {
     #[serde(default)]
     pub track_mode: String,
     #[serde(default)]
+    pub squad_id: String,
+    #[serde(default)]
+    pub team_code: String,
+    #[serde(default)]
     pub coop_phase: String,
     #[serde(default)]
     pub owned_slot_id: String,
@@ -362,6 +366,20 @@ pub struct PlanContributorShare {
 #[serde(rename_all = "camelCase")]
 pub struct PaperSquadPlan {
     pub paper_uid: String,
+    #[serde(default)]
+    pub squad_id: String,
+    #[serde(default)]
+    pub squad_title: String,
+    #[serde(default)]
+    pub track_mode: String,
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub read_only_public: bool,
+    #[serde(default)]
+    pub team_code: String,
+    #[serde(default)]
+    pub invite_text: String,
     pub revision: i32,
     #[serde(default)]
     pub governance: String,
@@ -398,10 +416,46 @@ pub struct DesignReport {
     #[serde(default)]
     pub track_mode: String,
     #[serde(default)]
+    pub squad_id: String,
+    #[serde(default)]
+    pub team_code: String,
+    #[serde(default)]
     pub co_contributors: Vec<PlanContributorShare>,
     pub achieved_specs: Vec<PaperSpecMetric>,
     pub report_md: String,
     pub waveform_urls: Vec<String>,
     pub disclaimer_version: String,
     pub submitted_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSquadInfo {
+    #[serde(default)]
+    pub squad_id: String,
+    pub team_code: String,
+    #[serde(default)]
+    pub track_mode: String,
+    pub paper_uid: String,
+    #[serde(default)]
+    pub paper_short_code: String,
+    #[serde(default)]
+    pub paper_title: String,
+    #[serde(default)]
+    pub pdk_node: String,
+    #[serde(default)]
+    pub creator_login: String,
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub read_only_public: bool,
+    #[serde(default)]
+    pub member_count: i32,
+    pub invite_text: String,
+    #[serde(default)]
+    pub join_url: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub plan: Option<PaperSquadPlan>,
 }

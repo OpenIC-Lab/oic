@@ -54,6 +54,8 @@ pub struct WorkspaceRunState {
     pub host: String,
     #[serde(default = "default_track_mode")]
     pub track_mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub team_code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_secret_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +199,17 @@ pub fn render_readonly_plan_markdown(plan: &PaperSquadPlan) -> String {
     ));
     out.push_str("> **DO NOT EDIT MANUALLY**: Auto-synchronized by `oic` from the shared `upstream` collective room.\n");
     out.push_str("> **SWMR Rule**: You may ONLY write to your own locked `ModuleSlot` via `oic plan update`. All peer slots and global electrical specs are strictly Read-Only unless agreed via `oic plan propose` + `oic plan ack`.\n\n");
+    if !plan.team_code.is_empty() {
+        out.push_str(&format!(
+            "- **Squad Code (小组代号)**: `{}` — `{}`\n",
+            plan.team_code,
+            if plan.invite_text.is_empty() {
+                format!("我正在复现 Open IC (openic.tech) 任务，小组代号 {}，你也来试试吧", plan.team_code)
+            } else {
+                plan.invite_text.clone()
+            }
+        ));
+    }
     out.push_str(&format!(
         "- **Governance**: `{}` (Decentralized Peer Consensus)\n",
         if plan.governance.is_empty() { "peer_consensus" } else { &plan.governance }

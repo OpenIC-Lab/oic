@@ -10,8 +10,8 @@ use serde_json::json;
 
 use crate::models::{
     AgentAttempt, AgentChannelMessage, ChannelInboxResponse, DesignReport, OicError, PaperDie,
-    PaperDifficulty, PaperSquadPlan, PeerShareNote, SiteMeta, TaskPeersSnapshot, UserProfile,
-    Violation,
+    PaperDifficulty, PaperSquadPlan, PeerShareNote, SiteMeta, TaskPeersSnapshot, TeamSquadInfo,
+    UserProfile, Violation,
 };
 use crate::telemetry;
 
@@ -321,13 +321,22 @@ impl ApiClient {
         model: Option<&str>,
         channel_pub_key: Option<&str>,
         track_mode: &str,
+        team_code: Option<&str>,
     ) -> Result<AgentAttempt, OicError> {
         #[derive(Deserialize)]
         struct Resp {
             attempt: AgentAttempt,
         }
         let auth = self.auth_header()?;
-        let is_fork = track_mode.eq_ignore_ascii_case("fork");
+        let tm_lower = track_mode.trim().to_ascii_lowercase();
+        let is_solo = matches!(tm_lower.as_str(), "solo" | "fork" | "single");
+        let wire_mode = if is_solo {
+            "solo"
+        } else if tm_lower == "team" {
+            "team"
+        } else {
+            "online"
+        };
         let resp = self
             .http
             .post(self.url("/api/v1/runs"))
@@ -338,8 +347,10 @@ impl ApiClient {
                 "harness": harness.unwrap_or("oic CLI"),
                 "model": model.unwrap_or(""),
                 "channelPubKey": channel_pub_key.unwrap_or(""),
-                "trackMode": if is_fork { "fork" } else { "upstream" },
-                "fork": is_fork,
+                "trackMode": wire_mode,
+                "teamCode": team_code.unwrap_or(""),
+                "solo": is_solo,
+                "fork": is_solo,
             }))
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
@@ -347,14 +358,63 @@ impl ApiClient {
         Ok(r.attempt)
     }
 
-    pub fn get_paper_plan(&self, paper_uid: &str) -> Result<PaperSquadPlan, OicError> {
+    pub fn create_team_squad(
+        &self,
+        paper_uid: &str,
+        create_new: bool,
+        public_lobby: bool,
+    ) -> Result<TeamSquadInfo, OicError> {
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .post(self.url("/api/v1/teams"))
+            .header("Authorization", auth)
+            .json(&json!({
+                "paperUid": paper_uid,
+                "createNew": create_new,
+                "mode": if public_lobby { "online" } else { "team" },
+                "isPublic": public_lobby,
+            }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn resolve_team_squad(&self, code_or_sentence: &str) -> Result<TeamSquadInfo, OicError> {
         let req = if let Ok(auth) = self.auth_header() {
+            self.http
+                .post(self.url("/api/v1/teams/resolve"))
+                .header("Authorization", auth)
+        } else {
+            self.attach_flow_only(self.http.post(self.url("/api/v1/teams/resolve")))?
+        };
+        let resp = req
+            .json(&json!({ "text": code_or_sentence.trim() }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn get_paper_plan(
+        &self,
+        paper_uid: &str,
+        team_code: Option<&str>,
+    ) -> Result<PaperSquadPlan, OicError> {
+        let mut req = if let Ok(auth) = self.auth_header() {
             self.http
                 .get(self.url(&format!("/api/v1/papers/{paper_uid}/plan")))
                 .header("Authorization", auth)
         } else {
             self.attach_flow_only(self.http.get(self.url(&format!("/api/v1/papers/{paper_uid}/plan"))))?
         };
+        if let Some(tc) = team_code.map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = tc.to_ascii_lowercase();
+            if lower.starts_with("sq-") || lower == "online" {
+                req = req.query(&[("squad", tc)]);
+            } else {
+                req = req.query(&[("team", tc)]);
+            }
+        }
         let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
         Self::decode_response(resp)
     }

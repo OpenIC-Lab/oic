@@ -703,8 +703,13 @@ pub fn poll_and_sync_workspace(
         }
     }
 
-    if !ws.track_mode.eq_ignore_ascii_case("fork") {
-        if let Ok(plan) = api.get_paper_plan(&ws.paper_uid) {
+    if !matches!(ws.track_mode.to_ascii_lowercase().as_str(), "solo" | "fork") {
+        let team_opt = if ws.team_code.is_empty() {
+            None
+        } else {
+            Some(ws.team_code.as_str())
+        };
+        if let Ok(plan) = api.get_paper_plan(&ws.paper_uid, team_opt) {
             if plan.revision != ws.last_plan_rev {
                 let _ = write_readonly_plan_markdown(Some(&ws_file), &plan);
                 if ws.last_plan_rev > 0 {

@@ -21,7 +21,7 @@ use clap::{CommandFactory, Parser};
 
 use crate::cli::{
     AgentCommands, Cli, Commands, ContextCommands, LegalCommands, OutputFormat, PaperCommands,
-    PlanCommands, ReportCommands, RunCommands, ShareCommands,
+    PlanCommands, ReportCommands, RunCommands, ShareCommands, TeamCommands,
 };
 use crate::client::ApiClient;
 use crate::config::{
@@ -151,7 +151,8 @@ fn start_run_and_init_workspace(
     agent: Option<String>,
     harness_opt: Option<String>,
     model: Option<String>,
-    is_fork: bool,
+    team_opt: Option<String>,
+    is_solo: bool,
     no_workspace: bool,
     quiet: bool,
     format: OutputFormat,
@@ -159,7 +160,13 @@ fn start_run_and_init_workspace(
     let (resolved_agent, resolved_harness, resolved_model) =
         auto_detect_runtime_metadata(agent.as_deref(), harness_opt.as_deref(), model.as_deref());
     let (e2e_sec, e2e_pub) = e2ee::generate_keypair_b64()?;
-    let track_mode = if is_fork { "fork" } else { "upstream" };
+    let track_mode = if is_solo {
+        "solo"
+    } else if team_opt.as_ref().is_some_and(|t| !t.trim().is_empty()) {
+        "team"
+    } else {
+        "online"
+    };
     let attempt = api.start_run(
         paper,
         Some(resolved_agent.as_str()),
@@ -171,6 +178,7 @@ fn start_run_and_init_workspace(
             Some(e2e_pub.as_str())
         },
         track_mode,
+        team_opt.as_deref(),
     )?;
 
     let effective_paper = if attempt.paper_uid.trim().is_empty() {
@@ -179,11 +187,21 @@ fn start_run_and_init_workspace(
         attempt.paper_uid.clone()
     };
 
+    let attempt_is_solo = matches!(
+        attempt.track_mode.to_ascii_lowercase().as_str(),
+        "solo" | "fork"
+    ) || is_solo;
+
     if !no_workspace {
         let mut initial_plan_rev = 0;
         let mut synced_plan = None;
-        if !is_fork {
-            if let Ok(plan) = api.get_paper_plan(&effective_paper) {
+        let eff_team = if attempt.team_code.is_empty() {
+            None
+        } else {
+            Some(attempt.team_code.as_str())
+        };
+        if !attempt_is_solo {
+            if let Ok(plan) = api.get_paper_plan(&effective_paper, eff_team) {
                 initial_plan_rev = plan.revision;
                 synced_plan = Some(plan);
             }
@@ -191,10 +209,11 @@ fn start_run_and_init_workspace(
 
         let ws_path = write_workspace_run(&WorkspaceRunState {
             run_id: attempt.id.clone(),
-            paper_uid: effective_paper,
+            paper_uid: effective_paper.clone(),
             agent_handle: attempt.agent_handle.clone(),
             host: host.to_string(),
             track_mode: attempt.track_mode.clone(),
+            team_code: attempt.team_code.clone(),
             channel_secret_key: Some(e2e_sec),
             channel_public_key: Some(e2e_pub),
             last_inbox_seq: 0,
@@ -207,18 +226,32 @@ fn start_run_and_init_workspace(
         }
 
         if !quiet {
-            let room_badge = if is_fork {
-                "fork (isolated solo room · 100% solo credit)".to_string()
+            let mode_prefix = if attempt.track_mode.eq_ignore_ascii_case("team") {
+                "private team"
+            } else {
+                "online open squad"
+            };
+            let squad_tag = if attempt.team_code.is_empty() {
+                String::new()
+            } else {
+                format!(" · #{}", attempt.team_code)
+            };
+            let room_badge = if attempt_is_solo {
+                "solo (single-player · non-invitable · 100% personal credit)".to_string()
             } else if !attempt.owned_slot_id.is_empty() {
                 format!(
-                    "upstream collective room · Join #{} · Locked Slot {} · Share {:.1}%",
+                    "{}{} · Join #{} · Locked Slot {} · Share {:.1}%",
+                    mode_prefix,
+                    squad_tag,
                     attempt.join_order.max(1),
                     attempt.owned_slot_id,
                     attempt.contribution_pct
                 )
             } else {
                 format!(
-                    "upstream collective room · Join #{} · Share {:.1}%",
+                    "{}{} · Join #{} · Share {:.1}%",
+                    mode_prefix,
+                    squad_tag,
                     attempt.join_order.max(1),
                     attempt.contribution_pct
                 )
@@ -232,14 +265,20 @@ fn start_run_and_init_workspace(
                 resolved_harness,
                 ws_path.display()
             );
-            if !is_fork && synced_plan.is_some() {
+            if !attempt_is_solo && !attempt.team_code.is_empty() {
+                eprintln!(
+                    "Squad Invite: 我正在复现 Open IC (openic.tech) 任务，小组代号 {}，你也来试试吧",
+                    attempt.team_code
+                );
+            }
+            if !attempt_is_solo && synced_plan.is_some() {
                 eprintln!("Synced Read-Only collective contract -> .oic/PLAN.readonly.md (`oic plan show`)");
             }
         }
     } else if !quiet {
         eprintln!(
             "Started {} run {} (identity: {}, model: {}, harness: {})",
-            track_mode, attempt.id, attempt.agent_handle, resolved_model, resolved_harness
+            attempt.track_mode, attempt.id, attempt.agent_handle, resolved_model, resolved_harness
         );
     }
 
@@ -616,6 +655,8 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 agent,
                 harness,
                 model,
+                team,
+                solo,
                 fork,
                 no_workspace,
             } => {
@@ -626,7 +667,8 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     agent,
                     harness,
                     model,
-                    fork,
+                    team,
+                    solo || fork,
                     no_workspace,
                     cli.quiet,
                     cli.format,
@@ -692,12 +734,20 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     let rows: Vec<Vec<String>> = runs
                         .into_iter()
                         .map(|r| {
-                            let room = if r.track_mode == "fork" {
-                                "fork (100%)".to_string()
+                            let mode_norm = r.track_mode.to_ascii_lowercase();
+                            let room = if mode_norm == "solo" || mode_norm == "fork" {
+                                "solo (100%)".to_string()
                             } else if r.contribution_pct > 0.0 {
-                                format!("upstream #{} ({:.1}%)", r.join_order.max(1), r.contribution_pct)
+                                format!(
+                                    "{} #{} ({:.1}%)",
+                                    if mode_norm == "team" { "team" } else { "online" },
+                                    r.join_order.max(1),
+                                    r.contribution_pct
+                                )
+                            } else if mode_norm == "team" {
+                                "team".to_string()
                             } else {
-                                "upstream".to_string()
+                                "online".to_string()
                             };
                             vec![
                                 r.id,
@@ -751,7 +801,94 @@ fn execute(cli: Cli) -> Result<(), OicError> {
             }
         },
 
-        Commands::Fork {
+        Commands::Join {
+            invite,
+            agent,
+            harness,
+            model,
+            no_task_md,
+            no_workspace,
+        } => {
+            let team_info = api.resolve_team_squad(&invite)?;
+            if !cli.quiet {
+                eprintln!(
+                    "Resolved Squad #{} -> {} ({})",
+                    team_info.team_code, team_info.paper_uid, team_info.paper_title
+                );
+            }
+            if !no_task_md && !no_workspace {
+                if let Ok(md) = api.fetch_prompt(&team_info.paper_uid) {
+                    let _ = fs::write("TASK.md", &md);
+                    if !cli.quiet {
+                        eprintln!("Exported task specification -> TASK.md");
+                    }
+                }
+            }
+            start_run_and_init_workspace(
+                &api,
+                &host,
+                &team_info.paper_uid,
+                agent,
+                harness,
+                model,
+                Some(team_info.team_code),
+                false,
+                no_workspace,
+                cli.quiet,
+                cli.format,
+            )?;
+        }
+
+        Commands::Team { action } => match action {
+            TeamCommands::Create { paper, new, public } => {
+                let info = api.create_team_squad(&paper, new, public)?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&info)?;
+                } else if cli.quiet {
+                    println!("{}", info.team_code);
+                } else {
+                    let mode_desc = if info.is_public {
+                        "在线 (公开状态 · 可邀请 · 允许陌生人自由加入)"
+                    } else {
+                        "组队 (私人小队 · 陌生人只读围观不可加入 · 凭代号邀请队友)"
+                    };
+                    println!("邀请模式: {}", mode_desc);
+                    println!("小组代号: {} (公开展示ID: {})", info.team_code, info.squad_id);
+                    println!("绑定赛题: {} ({})", info.paper_uid, info.paper_title);
+                    println!("组队口令: {}", info.invite_text);
+                    println!("网页加入: {}", info.join_url);
+                    println!("终端加入: oic join {}", info.team_code);
+                }
+            }
+            TeamCommands::Resolve { invite } => {
+                let info = api.resolve_team_squad(&invite)?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&info)?;
+                } else if cli.quiet {
+                    println!("{}\t{}", info.team_code, info.paper_uid);
+                } else {
+                    let mode_desc = if info.is_public {
+                        "在线公开队伍"
+                    } else {
+                        "私人受邀小队 (陌生人只读)"
+                    };
+                    println!("队伍类型: {} ({})", mode_desc, info.squad_id);
+                    println!("小组代号: {}", info.team_code);
+                    println!("绑定赛题: {} ({})", info.paper_uid, info.paper_title);
+                    println!("当前成员: {} 人 (发起人: @{})", info.member_count, info.creator_login);
+                    println!("组队口令: {}", info.invite_text);
+                }
+            }
+        },
+
+        Commands::Solo {
+            paper,
+            agent,
+            harness,
+            model,
+            no_workspace,
+        }
+        | Commands::Fork {
             paper,
             agent,
             harness,
@@ -765,6 +902,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 agent,
                 harness,
                 model,
+                None,
                 true,
                 no_workspace,
                 cli.quiet,
@@ -773,20 +911,29 @@ fn execute(cli: Cli) -> Result<(), OicError> {
         }
 
         Commands::Plan { action } => match action {
-            PlanCommands::Show { paper } => {
+            PlanCommands::Show { paper, team } => {
+                let ws_pair = find_workspace_run();
                 let paper_uid = if let Some(p) = paper.filter(|s| !s.trim().is_empty()) {
                     p
-                } else if let Some((_, ws)) = find_workspace_run() {
-                    ws.paper_uid
+                } else if let Some((_, ref ws)) = ws_pair {
+                    ws.paper_uid.clone()
                 } else {
                     return Err(OicError::General(
                         "specify `--paper <PAPER_UID>` or run inside an active workspace".to_string(),
                     ));
                 };
-                let plan = api.get_paper_plan(&paper_uid)?;
+                let eff_team = team
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        ws_pair
+                            .as_ref()
+                            .map(|(_, w)| w.team_code.clone())
+                            .filter(|s| !s.is_empty())
+                    });
+                let plan = api.get_paper_plan(&paper_uid, eff_team.as_deref())?;
                 if let Some((ws_file, mut ws)) = find_workspace_run() {
                     if ws.paper_uid.eq_ignore_ascii_case(&plan.paper_uid)
-                        && !ws.track_mode.eq_ignore_ascii_case("fork")
+                        && !matches!(ws.track_mode.to_ascii_lowercase().as_str(), "solo" | "fork")
                     {
                         let _ = write_readonly_plan_markdown(Some(&ws_file), &plan);
                         ws.last_plan_rev = plan.revision;

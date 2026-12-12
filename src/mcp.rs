@@ -182,7 +182,8 @@ fn handle_rpc_request(
         }),
         "resources/read" => {
             let md = if let Some((ws_file, ws)) = find_workspace_run() {
-                match api.get_paper_plan(&ws.paper_uid) {
+                let team_opt = if ws.team_code.is_empty() { None } else { Some(ws.team_code.as_str()) };
+                match api.get_paper_plan(&ws.paper_uid, team_opt) {
                     Ok(plan) => {
                         let _ = write_readonly_plan_markdown(Some(&ws_file), &plan);
                         render_readonly_plan_markdown(&plan)
@@ -256,7 +257,11 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 .map(str::to_string)
                 .or(default_paper)
                 .ok_or_else(|| "paperUid required when no active workspace run exists".to_string())?;
-            let plan = api.get_paper_plan(&paper).map_err(|e| e.to_string())?;
+            let team_opt = ws_pair
+                .as_ref()
+                .map(|(_, w)| w.team_code.as_str())
+                .filter(|s| !s.is_empty());
+            let plan = api.get_paper_plan(&paper, team_opt).map_err(|e| e.to_string())?;
             if let Some((ref f, _)) = ws_pair {
                 let _ = write_readonly_plan_markdown(Some(f), &plan);
             }
