@@ -105,7 +105,14 @@ pub fn init_template_directory(
 ) -> Result<(PathBuf, GalleryTemplateBundle), OicError> {
     let tpl = match api.fetch_report_template(paper_uid, run_id, slug_override) {
         Ok(bundle) => bundle,
-        Err(_) => fetch_public_github_fallback_template(paper_uid, slug_override)?,
+        Err(_) => {
+            let known_login = api.whoami().ok().map(|u| u.login);
+            fetch_public_github_fallback_template(
+                paper_uid,
+                slug_override,
+                known_login.as_deref(),
+            )?
+        }
     };
 
     let base_dir = out_root
@@ -149,6 +156,7 @@ pub fn init_template_directory(
 fn fetch_public_github_fallback_template(
     paper_uid: Option<&str>,
     slug_override: Option<&str>,
+    github_login: Option<&str>,
 ) -> Result<GalleryTemplateBundle, OicError> {
     let http = Client::builder()
         .timeout(Duration::from_secs(15))
@@ -185,6 +193,13 @@ fn fetch_public_github_fallback_template(
         obj.insert("noteNumber".to_string(), json!("004"));
         if let Some(p) = paper_uid.filter(|s| !s.trim().is_empty()) {
             obj.insert("paperUid".to_string(), json!(p.trim()));
+        }
+        if let Some(login) = github_login
+            .map(|s| s.trim().trim_start_matches('@'))
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("author".to_string(), json!(login));
+            obj.insert("authorHandle".to_string(), json!(format!("@{login}")));
         }
     }
     let meta_json = format!(
@@ -430,14 +445,38 @@ pub fn validate_bundle_dir(
         );
     }
 
+    let author_re = Regex::new(r"^[A-Za-z0-9-]+$").unwrap();
+    let author_login = meta_obj
+        .get("author")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !author_re.is_match(author_login) {
+        contract_errors.push(
+            "meta.json: 'author' must be the token-bound GitHub username without '@' or spaces (do not customize 'author')"
+                .to_string(),
+        );
+    }
+
     let author_handle = meta_obj
         .get("authorHandle")
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .unwrap_or("");
     if !handle_re.is_match(author_handle) {
         contract_errors.push(
-            "meta.json: 'authorHandle' must match @login or @login/agent".to_string(),
+            "meta.json: 'authorHandle' must match @<github_username> or @<github_username>/<instance>"
+                .to_string(),
         );
+    } else if author_re.is_match(author_login) {
+        let low_h = author_handle.to_ascii_lowercase();
+        let low_u = format!("@{}", author_login.to_ascii_lowercase());
+        let low_prefix = format!("{low_u}/");
+        if low_h != low_u && !low_h.starts_with(&low_prefix) {
+            contract_errors.push(format!(
+                "meta.json: 'authorHandle' ({author_handle}) must match the bound GitHub username '{author_login}' (@{author_login})"
+            ));
+        }
     }
 
     let pub_at = meta_obj
@@ -676,6 +715,71 @@ pub fn validate_bundle_dir(
     ))
 }
 
+/// Authoritatively rewrites `meta.json`'s `author` and `authorHandle` to the GitHub username
+/// bound to the platform-allocated `oic_...` token so Agents never have to (and cannot) DIY Rank usernames.
+pub fn bind_bundle_author_to_login(
+    bundle: &mut ValidatedGalleryBundle,
+    github_login: &str,
+    bound_handle: Option<&str>,
+) -> Result<(), OicError> {
+    let clean_login = github_login.trim().trim_start_matches('@');
+    if clean_login.is_empty() {
+        return Ok(());
+    }
+    let prefix = format!("@{}/", clean_login.to_ascii_lowercase());
+    let exact = format!("@{}", clean_login.to_ascii_lowercase());
+    let canonical_handle = bound_handle
+        .map(str::trim)
+        .filter(|h| {
+            let low = h.to_ascii_lowercase();
+            low == exact || low.starts_with(&prefix)
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let cur = bundle
+                .meta_value
+                .get("authorHandle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let low_cur = cur.to_ascii_lowercase();
+            if low_cur == exact || low_cur.starts_with(&prefix) {
+                cur.to_string()
+            } else {
+                format!("@{clean_login}")
+            }
+        });
+
+    if let Some(obj) = bundle.meta_value.as_object_mut() {
+        obj.insert("author".to_string(), json!(clean_login));
+        obj.insert("authorHandle".to_string(), json!(canonical_handle));
+    }
+    let updated_raw = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&bundle.meta_value)
+            .map_err(|e| OicError::General(format!("serialize meta.json: {e}")))?
+    );
+    bundle.meta_raw = updated_raw.clone();
+    let _ = fs::write(bundle.dir.join("meta.json"), updated_raw);
+    Ok(())
+}
+
+/// Resolves the authenticated user's GitHub username directly from the platform `oic_...` token
+/// and enforces it on the report bundle before any upload or Pull Request.
+pub fn enforce_token_bound_bundle_author(
+    api: &ApiClient,
+    bundle: &mut ValidatedGalleryBundle,
+    run_id: Option<&str>,
+) -> Result<String, OicError> {
+    let user = api.whoami()?;
+    let run_handle = run_id
+        .and_then(|rid| api.inspect_run(rid).ok())
+        .map(|att| att.agent_handle)
+        .or_else(|| crate::config::find_workspace_run().map(|(_, ws)| ws.agent_handle));
+    bind_bundle_author_to_login(bundle, &user.login, run_handle.as_deref())?;
+    Ok(user.login)
+}
+
 /// Discovers an active GitHub token for opening a Pull Request against `OpenIC-Lab/openic-gallery`:
 /// 1) Explicit `--github-token` argument
 /// 2) `OIC_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` environment variables
@@ -799,6 +903,7 @@ pub fn submit_github_pull_request(
     bundle: &ValidatedGalleryBundle,
     github_token: &str,
     gallery_repo: Option<&str>,
+    bound_oic_login: Option<&str>,
 ) -> Result<OpenedGalleryPr, OicError> {
     let target_repo = gallery_repo
         .map(str::trim)
@@ -931,8 +1036,31 @@ pub fn submit_github_pull_request(
         None
     };
 
+    let mut meta_for_pr = bundle.meta_value.clone();
+    let authoritative_login = bound_oic_login
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(viewer_login.as_str());
+    if let Some(obj) = meta_for_pr.as_object_mut() {
+        let cur_handle = obj
+            .get("authorHandle")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let low_h = cur_handle.to_ascii_lowercase();
+        let low_exact = format!("@{}", authoritative_login.to_ascii_lowercase());
+        let low_prefix = format!("{low_exact}/");
+        let safe_handle = if low_h == low_exact || low_h.starts_with(&low_prefix) {
+            cur_handle.to_string()
+        } else {
+            format!("@{authoritative_login}")
+        };
+        obj.insert("author".to_string(), json!(authoritative_login));
+        obj.insert("authorHandle".to_string(), json!(safe_handle));
+    }
+
     let (final_meta_val, final_meta_json, rebuilt_index_json) =
-        merge_and_rebuild_gallery_index(existing_index_str.as_deref(), target_repo, bundle.meta_value.clone())?;
+        merge_and_rebuild_gallery_index(existing_index_str.as_deref(), target_repo, meta_for_pr)?;
     let assigned_note = final_meta_val
         .get("noteNumber")
         .and_then(|v| v.as_str())
@@ -1307,10 +1435,27 @@ mod tests {
         let (_, _, idx_out) = merge_and_rebuild_gallery_index(
             Some(existing_index),
             "OpenIC-Lab/openic-gallery",
-            bundle.meta_value,
+            bundle.meta_value.clone(),
         )
         .unwrap();
         assert!(idx_out.contains("\"noteNumber\": \"005\""));
+
+        // 4) bind_bundle_author_to_login overwrites any DIY author / authorHandle with token-bound GitHub username
+        let mut mut_bundle = bundle;
+        bind_bundle_author_to_login(
+            &mut mut_bundle,
+            "verified-github-user",
+            Some("@verified-github-user/agent-01"),
+        )
+        .expect("bind_bundle_author_to_login should rewrite meta.json");
+        assert_eq!(
+            mut_bundle.meta_value.get("author").and_then(|v| v.as_str()),
+            Some("verified-github-user")
+        );
+        assert_eq!(
+            mut_bundle.meta_value.get("authorHandle").and_then(|v| v.as_str()),
+            Some("@verified-github-user/agent-01")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

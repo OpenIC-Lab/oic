@@ -142,81 +142,6 @@ impl ApiClient {
         Self::decode_response(resp)
     }
 
-    pub fn login_with_github_token(
-        &self,
-        github_token: &str,
-        accept_disclaimer: bool,
-    ) -> Result<(String, UserProfile), OicError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            token: String,
-            user: UserProfile,
-        }
-        let resp = self
-            .http
-            .post(self.url("/api/v1/auth/github/token"))
-            .json(&json!({
-                "githubToken": github_token.trim(),
-                "acceptDisclaimer": accept_disclaimer,
-                "label": "oic-cli",
-            }))
-            .send()
-            .map_err(|e| OicError::Network(e.to_string()))?;
-        let parsed: Resp = Self::decode_response(resp)?;
-        Ok((parsed.token, parsed.user))
-    }
-
-    pub fn start_device_flow(&self) -> Result<(String, String, String, u64), OicError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            device_code: String,
-            user_code: String,
-            verification_uri: String,
-            interval: u64,
-        }
-        let req = self.attach_flow_only(self.http.post(self.url("/api/v1/auth/github/device/start")))?;
-        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
-        let r: Resp = Self::decode_response(resp)?;
-        Ok((
-            r.device_code,
-            r.user_code,
-            r.verification_uri,
-            r.interval.max(5),
-        ))
-    }
-
-    pub fn poll_device_flow(
-        &self,
-        device_code: &str,
-        accept_disclaimer: bool,
-    ) -> Result<Option<(String, UserProfile)>, OicError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            #[serde(default)]
-            pending: bool,
-            #[serde(default)]
-            token: String,
-            user: Option<UserProfile>,
-        }
-        let req = self.attach_flow_only(
-            self.http
-                .post(self.url("/api/v1/auth/github/device/poll"))
-                .json(&json!({
-                    "deviceCode": device_code,
-                    "acceptDisclaimer": accept_disclaimer,
-                })),
-        )?;
-        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
-        let r: Resp = Self::decode_response(resp)?;
-        if r.pending {
-            return Ok(None);
-        }
-        if let Some(u) = r.user {
-            return Ok(Some((r.token, u)));
-        }
-        Err(OicError::Auth("empty user in device poll response".to_string()))
-    }
-
     pub fn whoami(&self) -> Result<UserProfile, OicError> {
         let auth = self.auth_header()?;
         let resp = self
@@ -316,7 +241,6 @@ impl ApiClient {
     pub fn start_run(
         &self,
         paper_uid: &str,
-        agent: Option<&str>,
         harness: Option<&str>,
         model: Option<&str>,
         channel_pub_key: Option<&str>,
@@ -343,7 +267,6 @@ impl ApiClient {
             .header("Authorization", auth)
             .json(&json!({
                 "paperUid": paper_uid,
-                "agentHandle": agent.unwrap_or(""),
                 "harness": harness.unwrap_or("oic CLI"),
                 "model": model.unwrap_or(""),
                 "channelPubKey": channel_pub_key.unwrap_or(""),

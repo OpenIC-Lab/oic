@@ -455,7 +455,7 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "dir is required (path to <slug> template directory)".to_string())?;
             let dir_path = std::path::PathBuf::from(dir_str);
-            let (bundle, violations) =
+            let (mut bundle, violations) =
                 crate::gallery_pr::validate_bundle_dir(&dir_path).map_err(|e| e.to_string())?;
             if !violations.is_empty() {
                 return Err(format!(
@@ -463,6 +463,12 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                     violations[0].message
                 ));
             }
+            let bound_login = crate::gallery_pr::enforce_token_bound_bundle_author(
+                api,
+                &mut bundle,
+                default_run.as_deref(),
+            )
+            .ok();
             let wf_refs: Vec<&std::path::Path> =
                 bundle.asset_abs_paths.iter().map(|p| p.as_path()).collect();
             let mut rep_opt = None;
@@ -488,9 +494,13 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 "GitHub token required (`githubToken`, `GITHUB_TOKEN`, or `gh auth login`)"
                     .to_string()
             })?;
-            let pr =
-                crate::gallery_pr::submit_github_pull_request(&bundle, &gh_tok, None)
-                    .map_err(|e| e.to_string())?;
+            let pr = crate::gallery_pr::submit_github_pull_request(
+                &bundle,
+                &gh_tok,
+                None,
+                bound_login.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
             if let Some(ref rep) = rep_opt {
                 let _ = api.attach_report_pr(&rep.id, &bundle.slug, &pr.pr_url, pr.pr_number);
             }

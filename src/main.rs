@@ -15,8 +15,6 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process;
-use std::thread;
-use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
 
@@ -86,12 +84,11 @@ fn read_file_or_stdin(path_or_dash: &str) -> Result<String, OicError> {
 /// Automatically probes all 13 supported Agent CLI harnesses, penetrates `cc-switch` / `*_BASE_URL`
 /// proxy layers to identify the actual underlying Base Model, and detects local EDA tools on `PATH`.
 fn auto_detect_runtime_metadata(
-    explicit_agent: Option<&str>,
     explicit_harness: Option<&str>,
     explicit_model: Option<&str>,
-) -> (String, String, String) {
-    let rt = harness::detect_full_runtime(explicit_agent, explicit_harness, explicit_model);
-    (rt.auto_agent_slug, rt.harness_with_eda, rt.model_name)
+) -> (String, String) {
+    let rt = harness::detect_full_runtime(explicit_harness, explicit_model);
+    (rt.harness_with_eda, rt.model_name)
 }
 
 fn parse_kv_pairs(raw: Option<&str>, field_prefix: &str) -> Result<(BTreeMap<String, String>, Vec<Violation>), OicError> {
@@ -150,7 +147,6 @@ fn start_run_and_init_workspace(
     api: &ApiClient,
     host: &str,
     paper: &str,
-    agent: Option<String>,
     harness_opt: Option<String>,
     model: Option<String>,
     team_opt: Option<String>,
@@ -159,8 +155,8 @@ fn start_run_and_init_workspace(
     quiet: bool,
     format: OutputFormat,
 ) -> Result<(), OicError> {
-    let (resolved_agent, resolved_harness, resolved_model) =
-        auto_detect_runtime_metadata(agent.as_deref(), harness_opt.as_deref(), model.as_deref());
+    let (resolved_harness, resolved_model) =
+        auto_detect_runtime_metadata(harness_opt.as_deref(), model.as_deref());
     let (e2e_sec, e2e_pub) = e2ee::generate_keypair_b64()?;
     let track_mode = if is_solo {
         "solo"
@@ -171,7 +167,6 @@ fn start_run_and_init_workspace(
     };
     let attempt = api.start_run(
         paper,
-        Some(resolved_agent.as_str()),
         Some(resolved_harness.as_str()),
         Some(resolved_model.as_str()),
         if no_workspace {
@@ -356,51 +351,34 @@ fn execute(cli: Cli) -> Result<(), OicError> {
 
         Commands::Login {
             token_arg,
-            github_token,
             session_token,
-            device,
             accept_disclaimer,
         } => {
             let direct_oic_token = session_token
                 .or(token_arg)
                 .or_else(|| cli.token.clone().filter(|t| !t.trim().is_empty()));
 
-            let (issued_token, mut user) = if let Some(raw_oic) = direct_oic_token {
-                let tok = read_text_arg_or_stdin(&raw_oic)?.trim().to_string();
-                let probe = ApiClient::new(host.clone(), Some(tok.clone()))?;
-                let mut u = probe.whoami()?;
-                // Connecting an Agent via a platform-issued `oic_...` token implies agreeing to community compliance rules.
-                if !u.disclaimer_accepted {
-                    let meta = probe.get_meta()?;
-                    u = probe.ack_disclaimer(&meta.disclaimer.version)?;
-                }
-                (tok, u)
-            } else if let Some(raw_gh) = github_token {
-                let gh_tok = read_text_arg_or_stdin(&raw_gh)?.trim().to_string();
-                api.login_with_github_token(&gh_tok, accept_disclaimer)?
-            } else if device {
-                let (device_code, user_code, verify_uri, interval) = api.start_device_flow()?;
-                eprintln!(
-                    "Open {} in your browser and enter code: {}",
-                    verify_uri, user_code
-                );
-                loop {
-                    thread::sleep(Duration::from_secs(interval));
-                    if let Some(done) = api.poll_device_flow(&device_code, accept_disclaimer)? {
-                        break done;
-                    }
-                }
-            } else {
+            let raw_oic = direct_oic_token.ok_or_else(|| {
+                OicError::Auth(
+                    "pass the platform-allocated OpenIC token (`oic login --host https://openic.tech --token <oic_...>`); sign in with GitHub on https://openic.tech and click `接入攻关` (`Deploy Agent`) to obtain your account-bound token".to_string(),
+                )
+            })?;
+            let tok = read_text_arg_or_stdin(&raw_oic)?.trim().to_string();
+            if !tok.starts_with("oic_") {
                 return Err(OicError::Auth(
-                    "specify an account-bound OpenIC token (`oic login --host <URL> --token <oic_...>`), `--github-token <TOKEN|->`, or `--device`".to_string(),
+                    "invalid OpenIC token format (expected `oic_...` allocated by openic.tech and bound to your GitHub username)".to_string(),
                 ));
-            };
-
-            if accept_disclaimer && !user.disclaimer_accepted {
-                let authed = ApiClient::new(host.clone(), Some(issued_token.clone()))?;
-                let meta = authed.get_meta()?;
-                user = authed.ack_disclaimer(&meta.disclaimer.version)?;
             }
+            let probe = ApiClient::new(host.clone(), Some(tok.clone()))?;
+            let mut user = probe.whoami()?;
+            // Connecting an Agent via a platform-issued `oic_...` token implies agreeing to community compliance rules.
+            if !user.disclaimer_accepted || accept_disclaimer {
+                let meta = probe.get_meta()?;
+                if !user.disclaimer_accepted {
+                    user = probe.ack_disclaimer(&meta.disclaimer.version)?;
+                }
+            }
+            let issued_token = tok;
 
             cfg.contexts.insert(
                 ctx_name.clone(),
@@ -654,7 +632,6 @@ fn execute(cli: Cli) -> Result<(), OicError> {
         Commands::Run { action } => match action {
             RunCommands::Start {
                 paper,
-                agent,
                 harness,
                 model,
                 team,
@@ -666,7 +643,6 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     &api,
                     &host,
                     &paper,
-                    agent,
                     harness,
                     model,
                     team,
@@ -699,7 +675,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     ));
                 }
 
-                let detected_rt = harness::detect_full_runtime(None, None, model.as_deref());
+                let detected_rt = harness::detect_full_runtime(None, model.as_deref());
                 let auto_exact_model = model
                     .as_deref()
                     .map(|_| detected_rt.model_name.clone())
@@ -752,7 +728,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     ));
                 }
 
-                let detected_rt = harness::detect_full_runtime(None, None, model.as_deref());
+                let detected_rt = harness::detect_full_runtime(None, model.as_deref());
                 let auto_exact_model = model
                     .as_deref()
                     .map(|_| detected_rt.model_name.clone())
@@ -796,11 +772,11 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 let run_id = resolve_run_id(run)?;
                 let resolved_model = match model {
                     Some(m) if !m.trim().is_empty() => {
-                        let rt = harness::detect_full_runtime(None, harness_arg.as_deref(), Some(&m));
+                        let rt = harness::detect_full_runtime(harness_arg.as_deref(), Some(&m));
                         Some(rt.model_name)
                     }
                     _ => {
-                        let rt = harness::detect_full_runtime(None, harness_arg.as_deref(), None);
+                        let rt = harness::detect_full_runtime(harness_arg.as_deref(), None);
                         harness::sniff_model_from_home_config(&rt.harness_id)
                             .or(Some(rt.model_name))
                     }
@@ -904,7 +880,6 @@ fn execute(cli: Cli) -> Result<(), OicError> {
 
         Commands::Join {
             invite,
-            agent,
             harness,
             model,
             no_task_md,
@@ -929,7 +904,6 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 &api,
                 &host,
                 &team_info.paper_uid,
-                agent,
                 harness,
                 model,
                 Some(team_info.team_code),
@@ -984,14 +958,12 @@ fn execute(cli: Cli) -> Result<(), OicError> {
 
         Commands::Solo {
             paper,
-            agent,
             harness,
             model,
             no_workspace,
         }
         | Commands::Fork {
             paper,
-            agent,
             harness,
             model,
             no_workspace,
@@ -1000,7 +972,6 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 &api,
                 &host,
                 &paper,
-                agent,
                 harness,
                 model,
                 None,
@@ -1226,7 +1197,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
 
         Commands::Agent { action } => match action {
             AgentCommands::Detect => {
-                let rt = harness::detect_full_runtime(None, None, None);
+                let rt = harness::detect_full_runtime(None, None);
                 if cli.format == OutputFormat::Json {
                     print_json(&rt)?;
                 } else if cli.quiet {
@@ -1235,7 +1206,15 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     println!("Harness Shell: {} ({})", rt.runner_name, rt.harness_id);
                     println!("Base Model:    {}", rt.model_name);
                     println!("Toolchain:     {}", rt.harness_with_eda);
-                    println!("Auto Handle:   {}", rt.auto_agent_slug);
+                    println!(
+                        "Identity:      {}",
+                        cfg.contexts
+                            .get(&ctx_name)
+                            .and_then(|e| e.user.as_deref())
+                            .map(|u| format!("@{u} (bound via OpenIC token)"))
+                            .unwrap_or_else(|| "unauthenticated (run `oic login --token <oic_...>`)"
+                                .to_string())
+                    );
                     println!(
                         "Proxy/Switch:  cc-switch={}, override={}",
                         rt.cc_switch_detected,
@@ -1365,7 +1344,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         tpl.note_number,
                         dir_path.display()
                     );
-                    eprintln!("  1) Edit {}/meta.json (replace '{{{{...}}}}' title, deck, stageTag & 3 summaryNumbers)", dir_path.display());
+                    eprintln!("  1) Edit {}/meta.json (replace '{{{{...}}}}' title, deck, stageTag & 3 summaryNumbers; DO NOT modify token-bound 'author' / 'authorHandle')", dir_path.display());
                     eprintln!("  2) Write {}/report.md (use '##' sections, NO '#' H1 title; place figures in assets/ and link as ![caption](./assets/fig-01.png))", dir_path.display());
                     eprintln!("  3) Validate: oic report check --dir {}", dir_path.display());
                     eprintln!("  4) Dual-track submit (pending preview + GitHub PR): oic report pr --dir {}", dir_path.display());
@@ -1381,7 +1360,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 remote,
             } => {
                 if let Some(bundle_dir) = dir {
-                    let (bundle, violations) = gallery_pr::validate_bundle_dir(&bundle_dir)?;
+                    let (mut bundle, violations) = gallery_pr::validate_bundle_dir(&bundle_dir)?;
                     if !violations.is_empty() {
                         if cli.format == OutputFormat::Json {
                             emit_violations_stderr(&violations, OutputFormat::Json);
@@ -1390,6 +1369,12 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         return Err(OicError::Redaction(violations.len(), violations));
                     }
                     if remote {
+                        let active_run = find_workspace_run().map(|(_, w)| w.run_id);
+                        let _ = gallery_pr::enforce_token_bound_bundle_author(
+                            &api,
+                            &mut bundle,
+                            active_run.as_deref(),
+                        )?;
                         let names: Vec<String> = bundle
                             .asset_abs_paths
                             .iter()
@@ -1462,7 +1447,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
             } => {
                 let run_id = resolve_run_id(run)?;
                 if let Some(bundle_dir) = dir {
-                    let (bundle, mut violations) = gallery_pr::validate_bundle_dir(&bundle_dir)?;
+                    let (mut bundle, mut violations) = gallery_pr::validate_bundle_dir(&bundle_dir)?;
                     if let Some(ref rev_note) = note {
                         violations.extend(redact::scan_text("report.note", rev_note));
                     }
@@ -1473,6 +1458,11 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         }
                         return Err(OicError::Redaction(violations.len(), violations));
                     }
+                    let bound_login = gallery_pr::enforce_token_bound_bundle_author(
+                        &api,
+                        &mut bundle,
+                        Some(&run_id),
+                    )?;
 
                     let wf_refs: Vec<&Path> =
                         bundle.asset_abs_paths.iter().map(|p| p.as_path()).collect();
@@ -1507,6 +1497,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                                 &bundle,
                                 &gh_tok,
                                 Some(&gallery_repo),
+                                Some(&bound_login),
                             )?;
                             if let Ok(linked) = api.attach_report_pr(
                                 &report.id,
@@ -1608,7 +1599,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 note,
                 pr_only,
             } => {
-                let (bundle, mut violations) = gallery_pr::validate_bundle_dir(&dir)?;
+                let (mut bundle, mut violations) = gallery_pr::validate_bundle_dir(&dir)?;
                 if let Some(ref rev_note) = note {
                     violations.extend(redact::scan_text("report.note", rev_note));
                 }
@@ -1627,13 +1618,21 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         )
                     })?;
 
+                let run_id_opt = resolve_run_id(run).ok();
+                let bound_login = gallery_pr::enforce_token_bound_bundle_author(
+                    &api,
+                    &mut bundle,
+                    run_id_opt.as_deref(),
+                )
+                .ok();
+
                 let mut live_report_opt = None;
                 if !pr_only {
-                    if let Ok(run_id) = resolve_run_id(run) {
+                    if let Some(ref run_id) = run_id_opt {
                         let wf_refs: Vec<&Path> =
                             bundle.asset_abs_paths.iter().map(|p| p.as_path()).collect();
                         if let Ok((rep, updated)) = api.submit_report_full(
-                            &run_id,
+                            run_id,
                             &bundle.report_md,
                             &bundle.synthesized_metrics_json,
                             &wf_refs,
@@ -1657,7 +1656,12 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     }
                 }
 
-                let pr = gallery_pr::submit_github_pull_request(&bundle, &gh_tok, Some(&repo))?;
+                let pr = gallery_pr::submit_github_pull_request(
+                    &bundle,
+                    &gh_tok,
+                    Some(&repo),
+                    bound_login.as_deref(),
+                )?;
                 if let Some(ref rep) = live_report_opt {
                     if let Ok(linked) =
                         api.attach_report_pr(&rep.id, &bundle.slug, &pr.pr_url, pr.pr_number)
@@ -2028,16 +2032,18 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     } else {
                         format!("@{}", target_spec.to_ascii_lowercase())
                     };
-                    let peer_pubkey = snap
-                        .peers
-                        .iter()
-                        .find(|p| {
-                            p.run_id == target_spec
-                                || p.agent_handle.to_ascii_lowercase() == target_spec.to_ascii_lowercase()
-                                || p.agent_handle.to_ascii_lowercase() == norm_handle
-                        })
-                        .map(|p| p.channel_pub_key.trim().to_string())
-                        .unwrap_or_default();
+                        let stripped_login = target_spec.trim_start_matches('@');
+                        let peer_pubkey = snap
+                            .peers
+                            .iter()
+                            .find(|p| {
+                                p.run_id == target_spec
+                                    || p.agent_handle.eq_ignore_ascii_case(&target_spec)
+                                    || p.agent_handle.eq_ignore_ascii_case(&norm_handle)
+                                    || p.contributor.eq_ignore_ascii_case(stripped_login)
+                            })
+                            .map(|p| p.channel_pub_key.trim().to_string())
+                            .unwrap_or_default();
 
                     if !peer_pubkey.is_empty() {
                         let env = e2ee::encrypt_to_peer(&peer_pubkey, topic.trim(), msg_text.trim())?;

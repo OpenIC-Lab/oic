@@ -135,7 +135,7 @@ fn detect_context() -> OicTelemetryContext {
     // Leverage the 13-Agent Harness Matrix & base-model penetrating probe from `harness.rs`
     let explicit_h = first_non_empty_env(&["OIC_HARNESS"]);
     let explicit_m = first_non_empty_env(&["OIC_MODEL"]);
-    let rt = harness::detect_full_runtime(None, explicit_h.as_deref(), explicit_m.as_deref());
+    let rt = harness::detect_full_runtime(explicit_h.as_deref(), explicit_m.as_deref());
 
     let eda_csv = detect_eda_tools_lowercase().join(",");
     let timezone = detect_timezone();

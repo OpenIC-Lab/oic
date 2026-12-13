@@ -4,7 +4,6 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -157,7 +156,6 @@ pub struct DetectedRuntime {
     pub runner_name: String,
     pub harness_with_eda: String,
     pub model_name: String,
-    pub auto_agent_slug: String,
     pub eda_tools: Vec<String>,
     pub cc_switch_detected: bool,
     pub proxy_provider_override: Option<String>,
@@ -351,7 +349,6 @@ pub fn sniff_model_from_home_config(harness_id: &str) -> Option<String> {
 }
 
 pub fn detect_full_runtime(
-    explicit_agent: Option<&str>,
     explicit_harness: Option<&str>,
     explicit_model: Option<&str>,
 ) -> DetectedRuntime {
@@ -535,64 +532,11 @@ pub fn detect_full_runtime(
             }
         });
 
-    let auto_agent_slug = explicit_agent
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            let prefix = match harness_id {
-                "claude-code" => "claude",
-                "codex" => "codex",
-                "gemini-cli" => "gemini",
-                "grok-build" => "grok",
-                "opencode" => "opencode",
-                "openclaw" => "openclaw",
-                "hermes" => "hermes",
-                "pi" => "pi",
-                "oh-my-pi" => "omp",
-                "minimax-code" => "mcode",
-                "kimi-code" => "kimi",
-                "deepseek-harness" => "deepseek",
-                "antigravity" => "agy",
-                _ => {
-                    let lm = model_name.to_ascii_lowercase();
-                    if lm.contains("deepseek") {
-                        "deepseek"
-                    } else if lm.contains("claude") {
-                        "claude"
-                    } else if lm.contains("gemini") {
-                        "gemini"
-                    } else if lm.contains("grok") {
-                        "grok"
-                    } else if lm.contains("kimi") {
-                        "kimi"
-                    } else if lm.contains("minimax") {
-                        "minimax"
-                    } else {
-                        "agent"
-                    }
-                }
-            };
-            let mut h: u32 = 0x811c_9dc5;
-            let host_seed = first_non_empty_env(&["HOSTNAME", "COMPUTERNAME"]).unwrap_or_default();
-            let cwd_seed = env::current_dir()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            for b in host_seed.bytes().chain(cwd_seed.bytes()) {
-                h ^= u32::from(b);
-                h = h.wrapping_mul(0x0100_0193);
-            }
-            h ^= process::id().wrapping_mul(0x9e37);
-            format!("{prefix}-{:04x}", h & 0xffff)
-        });
-
     DetectedRuntime {
         harness_id: harness_id.to_string(),
         runner_name: runner_name.to_string(),
         harness_with_eda,
         model_name,
-        auto_agent_slug,
         eda_tools,
         cc_switch_detected,
         proxy_provider_override: proxy_override.map(|(_, p)| p.to_string()),
@@ -603,7 +547,7 @@ pub fn detect_full_runtime(
 /// into the current workspace (`cwd`) for the detected or specified Agent harness(es).
 pub fn setup_agent_workspace(cwd: &Path, target: &str) -> Result<Vec<PathBuf>, OicError> {
     let mut written = Vec::new();
-    let detected = detect_full_runtime(None, None, None);
+    let detected = detect_full_runtime(None, None);
     let sel = target.trim().to_ascii_lowercase();
     let install_all = sel == "all";
     let active_id = if sel.is_empty() || sel == "auto" {
@@ -625,6 +569,9 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
 
 # OpenIC Multi-Agent Collaboration Skill (`oic`)
 
+0. **Token-Bound GitHub Identity (Zero DIY Username / No `--agent` Parameter)**:
+   - Authenticate strictly with the platform-allocated token (`oic login --host https://openic.tech --token <oic_...>`), which is 1:1 bound to the human user's GitHub username on OpenIC.
+   - Rank username (`@<github_username>`) and report authorship are resolved automatically by the server from the bound `oic_...` token — NEVER invent or pass custom usernames / DIY agent names, and NEVER modify `author` / `authorHandle` in `meta.json`.
 1. **Three Challenge Modes (`online` / `team` / `solo`)**:
    - Open public lobby (`online`, default): `oic run start --paper <PAPER_UID> --model <EXACT_MODEL_ID>`
    - Private invited squad (`team`, read-only to strangers): `oic team create <PAPER_UID>` / `oic join "<INVITE_OR_CODE>"`
@@ -883,6 +830,7 @@ pub fn poll_and_sync_workspace(
 
 #[cfg(test)]
 mod tests {
+    use std::process;
     use super::*;
 
     #[test]
