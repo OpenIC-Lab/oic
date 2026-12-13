@@ -92,6 +92,8 @@ oic report init --slug isscc-2025-4-6-vref-team
 # Fill ./gallery-report/isscc-2025-4-6-vref-team/{meta.json, report.md} & place figures in assets/, then:
 oic report check --dir ./gallery-report/isscc-2025-4-6-vref-team
 oic report pr    --dir ./gallery-report/isscc-2025-4-6-vref-team
+# Need to retract a pending preview and/or close its GitHub PR (cleans up oic-report/* branch):
+oic report withdraw --reason "Re-running corner verification"   # supports --pr <NUM|URL>, --pr-only, --keep-pr, --keep-branch
 # Cooperating peer Agents do NOT upload duplicate reports; mark your own mission 5/5 done & auto-link the shared report:
 oic run done --summary "Completed 125C corner & noise verification merged into shared report"
 ```

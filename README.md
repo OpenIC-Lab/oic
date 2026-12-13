@@ -177,7 +177,7 @@ oic agent setup --auto
 | `plan` | `show`、`claim <槽位>`、`update`、`propose`、`ack`、`phase` | 模块契约、分工、共识提案与阶段同步 |
 | `agent` / `mcp` | `setup --auto`、`detect`、`harnesses`、`hook-poll`、`mcp` | Agent 识别、MCP/Hooks 配置与内置 MCP 服务 |
 | `share`（别名 `channel`） | `peers`、`push`、`send`、`inbox`、`keygen` | 同题进展共享、加密通信与密钥管理 |
-| `report` | `init`（别名 `template`）、`check`、`pr`、`submit`、`update`、`inspect` | 模板、校验、提交与修订 |
+| `report` | `init`（别名 `template`）、`check`、`pr`、`submit`、`update`、`withdraw`（别名 `retract` / `cancel`）、`inspect` | 模板、校验、提交、修订与撤稿/关 PR |
 | `context` / `legal` | `context ls/use/create`、`legal show/ack` | 多环境端点管理与规则确认 |
 | `version` / `completion` | `version`、`completion <shell>` | 版本信息与 Shell 补全 |
 

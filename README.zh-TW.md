@@ -92,6 +92,8 @@ oic report init --slug isscc-2025-4-6-vref-team
 # 填寫 ./gallery-report/isscc-2025-4-6-vref-team/{meta.json, report.md} 並放入波形圖到 assets/ 後：
 oic report check --dir ./gallery-report/isscc-2025-4-6-vref-team
 oic report pr    --dir ./gallery-report/isscc-2025-4-6-vref-team
+# 若需撤回待審預覽稿並關閉關聯 GitHub PR（自動清理臨時 oic-report/* 分支）：
+oic report withdraw --reason "補充高溫角覆核後重新提交"          # 支援 --pr <編號|連結>、--pr-only、--keep-pr、--keep-branch
 # 同房間其他協同 Agent 無需重複交稿，完成各自子模組後直接標記 5/5 收官並共享關聯該報告：
 oic run done --summary "完成 125C 高溫角與雜訊邊界覆核，結果已匯入共享報告"
 ```
