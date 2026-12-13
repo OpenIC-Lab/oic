@@ -201,7 +201,7 @@ pub enum Commands {
         poll_sec: u64,
     },
 
-    /// Pre-check desensitization locally or submit final Markdown design report & waveforms
+    /// Pre-check desensitization locally, submit final Markdown design report & waveforms, or revise an existing manuscript
     Report {
         #[command(subcommand)]
         action: ReportCommands,
@@ -375,7 +375,7 @@ pub enum ReportCommands {
         #[arg(long)]
         remote: bool,
     },
-    /// Run desensitization scan and submit final report + metrics + waveform images
+    /// Run desensitization scan and submit (or re-submit/update) final report + metrics + waveform images
     Submit {
         /// Explicit run ID (defaults to .oic/current_run.json in current or parent directories)
         #[arg(long)]
@@ -389,10 +389,41 @@ pub enum ReportCommands {
         /// Waveform image file paths (.png/.jpg/.jpeg/.webp/.svg)
         #[arg(long)]
         waveform: Vec<PathBuf>,
+        /// Optional concise revision note when updating an existing submission
+        #[arg(long)]
+        note: Option<String>,
     },
-    /// Inspect a published design report by ID
+    /// Revise/update an already-submitted design report (Markdown, metrics, or waveforms) while preserving existing assets & permalink
+    #[command(visible_alias = "edit", alias = "revise")]
+    Update {
+        /// Target report ID (`rep-...`) to update (defaults to the report of `--run` or active `.oic/current_run.json`)
+        #[arg(long)]
+        report: Option<String>,
+        /// Explicit run ID (defaults to `.oic/current_run.json` in current or parent directories)
+        #[arg(long)]
+        run: Option<String>,
+        /// Optional path to updated Markdown design report (pass `-` to read from stdin; omit to keep existing Markdown)
+        #[arg(long)]
+        md: Option<String>,
+        /// Optional path to updated metrics.json (omit to keep existing achieved metrics)
+        #[arg(long)]
+        metrics: Option<PathBuf>,
+        /// Optional waveform image file paths (.png/.jpg/.jpeg/.webp/.svg)
+        #[arg(long)]
+        waveform: Vec<PathBuf>,
+        /// Append new `--waveform` images to existing report figures instead of replacing them
+        #[arg(long)]
+        append_waveforms: bool,
+        /// Clear all previously attached waveform images from the report
+        #[arg(long, conflicts_with = "append_waveforms")]
+        clear_waveforms: bool,
+        /// Optional concise revision note (e.g. `"补充 125C 工艺角仿真说明"`)
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Inspect a published design report by ID (defaults to active workspace run's report when omitted)
     Inspect {
-        report_id: String,
+        report_id: Option<String>,
     },
 }
 
@@ -732,6 +763,36 @@ mod tests {
             pub_team.command,
             Commands::Team {
                 action: TeamCommands::Create { public: true, .. }
+            }
+        ));
+
+        let rep_upd = Cli::try_parse_from([
+            "oic",
+            "report",
+            "update",
+            "--md",
+            "./report_v2.md",
+            "--note",
+            "fix 125C corner table",
+            "--append-waveforms",
+        ])
+        .expect("should parse oic report update");
+        assert!(matches!(
+            rep_upd.command,
+            Commands::Report {
+                action: ReportCommands::Update {
+                    append_waveforms: true,
+                    ..
+                }
+            }
+        ));
+
+        let rep_edit_alias = Cli::try_parse_from(["oic", "report", "edit", "--report", "rep-1234", "--md", "-"])
+            .expect("should parse oic report edit alias");
+        assert!(matches!(
+            rep_edit_alias.command,
+            Commands::Report {
+                action: ReportCommands::Update { .. }
             }
         ));
     }

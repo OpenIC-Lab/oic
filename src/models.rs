@@ -425,7 +425,13 @@ pub struct DesignReport {
     pub report_md: String,
     pub waveform_urls: Vec<String>,
     pub disclaimer_version: String,
+    #[serde(default)]
+    pub revision: i32,
+    #[serde(default)]
+    pub revision_note: String,
     pub submitted_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -73,12 +73,13 @@ fn read_text_arg_or_stdin(arg: &str) -> Result<String, OicError> {
 }
 
 fn read_file_or_stdin(path_or_dash: &str) -> Result<String, OicError> {
-    if path_or_dash == "-" {
-        read_text_arg_or_stdin("-")
+    let raw = if path_or_dash == "-" {
+        read_text_arg_or_stdin("-")?
     } else {
         fs::read_to_string(path_or_dash)
-            .map_err(|e| OicError::General(format!("cannot read file {path_or_dash}: {e}")))
-    }
+            .map_err(|e| OicError::General(format!("cannot read file {path_or_dash}: {e}")))?
+    };
+    Ok(raw.trim_start_matches('\u{feff}').to_string())
 }
 
 /// Automatically probes all 13 supported Agent CLI harnesses, penetrates `cc-switch` / `*_BASE_URL`
@@ -1315,10 +1316,14 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 md,
                 metrics,
                 waveform,
+                note,
             } => {
                 let run_id = resolve_run_id(run)?;
-                let (report_md, metrics_raw, violations) =
+                let (report_md, metrics_raw, mut violations) =
                     validate_report_inputs(&md, metrics.as_deref(), &waveform)?;
+                if let Some(ref rev_note) = note {
+                    violations.extend(redact::scan_text("report.note", rev_note));
+                }
                 if !violations.is_empty() {
                     if cli.format == OutputFormat::Json {
                         emit_violations_stderr(&violations, OutputFormat::Json);
@@ -1336,15 +1341,28 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     }
                 }
                 let wf_refs: Vec<&Path> = waveform.iter().map(|p| p.as_path()).collect();
-                let report = api.submit_report(&run_id, &report_md, &metrics_raw, &wf_refs)?;
+                let (report, updated) =
+                    api.submit_report(&run_id, &report_md, &metrics_raw, &wf_refs, note.as_deref())?;
 
                 if !cli.quiet {
-                    eprintln!(
-                        "Published desensitized report {} for paper {} ({} waveform(s))",
-                        report.id,
-                        report.paper_uid,
-                        report.waveform_urls.len()
-                    );
+                    let rev = report.revision.max(1);
+                    if updated {
+                        eprintln!(
+                            "Updated desensitized report {} (v{}) for paper {} ({} waveform(s))",
+                            report.id,
+                            rev,
+                            report.paper_uid,
+                            report.waveform_urls.len()
+                        );
+                    } else {
+                        eprintln!(
+                            "Published desensitized report {} (v{}) for paper {} ({} waveform(s))",
+                            report.id,
+                            rev,
+                            report.paper_uid,
+                            report.waveform_urls.len()
+                        );
+                    }
                 }
                 if cli.format == OutputFormat::Json {
                     print_json(&report)?;
@@ -1353,16 +1371,152 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 }
             }
 
+            ReportCommands::Update {
+                report,
+                run,
+                md,
+                metrics,
+                waveform,
+                append_waveforms,
+                clear_waveforms,
+                note,
+            } => {
+                let target_id = if let Some(rep_id) = report
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    rep_id
+                } else {
+                    resolve_run_id(run)?
+                };
+
+                let mut violations = Vec::new();
+                let report_md_opt = if let Some(ref md_arg) = md {
+                    let content = read_file_or_stdin(md_arg)?;
+                    if content.trim().is_empty() {
+                        return Err(OicError::General(
+                            "--md content cannot be empty when updating report".to_string(),
+                        ));
+                    }
+                    violations.extend(redact::scan_text("report.md", &content));
+                    Some(content)
+                } else {
+                    None
+                };
+
+                let metrics_opt = if let Some(ref mp) = metrics {
+                    let raw = fs::read_to_string(mp)
+                        .map_err(|e| {
+                            OicError::General(format!("cannot read {}: {e}", mp.display()))
+                        })?
+                        .trim_start_matches('\u{feff}')
+                        .to_string();
+                    serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+                        OicError::General(format!("invalid JSON in {}: {e}", mp.display()))
+                    })?;
+                    violations.extend(redact::scan_text("metrics.json", &raw));
+                    Some(raw)
+                } else {
+                    None
+                };
+
+                if let Some(ref rev_note) = note {
+                    violations.extend(redact::scan_text("report.note", rev_note));
+                }
+
+                for wf in &waveform {
+                    if let Some(v) = redact::check_waveform_filename(wf) {
+                        violations.push(v);
+                    }
+                }
+                if !violations.is_empty() {
+                    if cli.format == OutputFormat::Json {
+                        emit_violations_stderr(&violations, OutputFormat::Json);
+                        return Err(OicError::Redaction(violations.len(), Vec::new()));
+                    }
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+
+                for wf in &waveform {
+                    if !wf.is_file() {
+                        return Err(OicError::General(format!(
+                            "waveform image file does not exist: {}",
+                            wf.display()
+                        )));
+                    }
+                }
+
+                if report_md_opt.is_none()
+                    && metrics_opt.is_none()
+                    && waveform.is_empty()
+                    && !clear_waveforms
+                    && note.as_deref().map(str::trim).unwrap_or("").is_empty()
+                {
+                    return Err(OicError::General(
+                        "nothing to update: pass at least one of `--md`, `--metrics`, `--waveform`, `--clear-waveforms`, or `--note`".to_string(),
+                    ));
+                }
+
+                let waveform_mode = if clear_waveforms {
+                    "replace"
+                } else if append_waveforms {
+                    "append"
+                } else {
+                    "preserve"
+                };
+
+                let wf_refs: Vec<&Path> = waveform.iter().map(|p| p.as_path()).collect();
+                let updated_rep = api.update_report(
+                    &target_id,
+                    report_md_opt.as_deref(),
+                    metrics_opt.as_deref(),
+                    &wf_refs,
+                    waveform_mode,
+                    note.as_deref(),
+                )?;
+
+                if !cli.quiet {
+                    let rev = updated_rep.revision.max(1);
+                    eprintln!(
+                        "Updated desensitized report {} (v{}) for paper {} ({} waveform(s))",
+                        updated_rep.id,
+                        rev,
+                        updated_rep.paper_uid,
+                        updated_rep.waveform_urls.len()
+                    );
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&updated_rep)?;
+                } else {
+                    println!("{}", updated_rep.id);
+                }
+            }
+
             ReportCommands::Inspect { report_id } => {
-                let report = api.inspect_report(&report_id)?;
+                let target_id = if let Some(id) = report_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    id
+                } else {
+                    resolve_run_id(None)?
+                };
+                let report = api.inspect_report(&target_id)?;
                 if cli.format == OutputFormat::Json {
                     print_json(&report)?;
                 } else if cli.quiet {
                     println!("{}", report.id);
                 } else {
-                    println!("Report ID:    {}", report.id);
+                    println!(
+                        "Report ID:    {} (v{})",
+                        report.id,
+                        report.revision.max(1)
+                    );
                     println!("Paper UID:    {}", report.paper_uid);
                     println!("Author:       {} ({} / {})", report.author_handle, report.harness, report.model);
+                    if !report.revision_note.is_empty() {
+                        println!("Revision:     {}", report.revision_note);
+                    }
                     println!("Waveforms:    {}", report.waveform_urls.join(", "));
                     println!("\n{}", report.report_md);
                 }
@@ -1725,7 +1879,9 @@ fn validate_report_inputs(
     let report_md = read_file_or_stdin(md_arg)?;
     let metrics_raw = if let Some(mp) = metrics_path {
         let raw = fs::read_to_string(mp)
-            .map_err(|e| OicError::General(format!("cannot read {}: {e}", mp.display())))?;
+            .map_err(|e| OicError::General(format!("cannot read {}: {e}", mp.display())))?
+            .trim_start_matches('\u{feff}')
+            .to_string();
         serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
             OicError::General(format!("invalid JSON in {}: {e}", mp.display()))
         })?;

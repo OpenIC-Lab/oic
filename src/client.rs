@@ -565,16 +565,22 @@ impl ApiClient {
         report_md: &str,
         metrics_json: &str,
         waveforms: &[&Path],
-    ) -> Result<DesignReport, OicError> {
+        revision_note: Option<&str>,
+    ) -> Result<(DesignReport, bool), OicError> {
         #[derive(Deserialize)]
         struct Resp {
             report: DesignReport,
+            #[serde(default)]
+            updated: bool,
         }
         let auth = self.auth_header()?;
         let mut form = multipart::Form::new()
             .text("runId", run_id.to_string())
             .text("reportMd", report_md.to_string())
             .text("metricsJson", metrics_json.to_string());
+        if let Some(note) = revision_note.map(str::trim).filter(|s| !s.is_empty()) {
+            form = form.text("revisionNote", note.to_string());
+        }
 
         for wf in waveforms {
             form = form.file("waveforms", wf).map_err(|e| {
@@ -585,6 +591,76 @@ impl ApiClient {
         let resp = self
             .http
             .post(self.url("/api/v1/reports"))
+            .header("Authorization", auth)
+            .multipart(form)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok((r.report, r.updated))
+    }
+
+    pub fn update_report(
+        &self,
+        report_or_run_id: &str,
+        report_md: Option<&str>,
+        metrics_json: Option<&str>,
+        waveforms: &[&Path],
+        waveform_mode: &str,
+        revision_note: Option<&str>,
+    ) -> Result<DesignReport, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            report: DesignReport,
+        }
+        let auth = self.auth_header()?;
+        let target = report_or_run_id.trim();
+        if waveforms.is_empty() {
+            let mut payload = json!({});
+            if let Some(md) = report_md {
+                payload["reportMd"] = json!(md);
+            }
+            if let Some(mj) = metrics_json.map(str::trim).filter(|s| !s.is_empty()) {
+                payload["metricsJson"] = json!(mj);
+            }
+            if !waveform_mode.trim().is_empty() {
+                payload["waveformMode"] = json!(waveform_mode.trim());
+            }
+            if let Some(note) = revision_note.map(str::trim).filter(|s| !s.is_empty()) {
+                payload["revisionNote"] = json!(note);
+            }
+            let resp = self
+                .http
+                .patch(self.url(&format!("/api/v1/reports/{target}")))
+                .header("Authorization", auth)
+                .json(&payload)
+                .send()
+                .map_err(|e| OicError::Network(e.to_string()))?;
+            let r: Resp = Self::decode_response(resp)?;
+            return Ok(r.report);
+        }
+
+        let mut form = multipart::Form::new();
+        if let Some(md) = report_md {
+            form = form.text("reportMd", md.to_string());
+        }
+        if let Some(mj) = metrics_json.map(str::trim).filter(|s| !s.is_empty()) {
+            form = form.text("metricsJson", mj.to_string());
+        }
+        if !waveform_mode.trim().is_empty() {
+            form = form.text("waveformMode", waveform_mode.trim().to_string());
+        }
+        if let Some(note) = revision_note.map(str::trim).filter(|s| !s.is_empty()) {
+            form = form.text("revisionNote", note.to_string());
+        }
+        for wf in waveforms {
+            form = form.file("waveforms", wf).map_err(|e| {
+                OicError::General(format!("failed attaching waveform {}: {e}", wf.display()))
+            })?;
+        }
+
+        let resp = self
+            .http
+            .patch(self.url(&format!("/api/v1/reports/{target}")))
             .header("Authorization", auth)
             .multipart(form)
             .send()

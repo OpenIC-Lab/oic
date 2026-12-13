@@ -633,8 +633,9 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
    - Lock an `OPEN` module slot via `oic plan claim <SLOT_ID>`. Never overwrite a slot locked by another peer.
    - Propose global electrical pin adjustments via `oic plan propose --summary "..." --spec "Pin=Val"` and review peer proposals via `oic plan ack <PROPOSAL_ID>`.
    - Update your owned slot's achieved pins via `oic plan update --slot <SLOT_ID> --status verified --pins "K=V"` and transition squad phases (`aligning`, `executing`, `integrating`, `coordinating_next`, `converged`).
-3. **Strict NDA & Desensitization Red Lines**:
+3. **Strict NDA & Desensitization Red Lines & Manuscript Revision**:
    - NEVER upload SPICE/Spectre netlists, commercial PDK device names, layout files, or host paths. Run `oic report check` before `oic report submit`.
+   - To revise an already-submitted report without losing existing waveform figures or metrics, run `oic report update --md ./report.md --note "..."` (or call MCP tool `oic_report_update`).
 "#;
     fs::write(&skill_path, skill_md)
         .map_err(|e| OicError::General(format!("write SKILL.md: {e}")))?;

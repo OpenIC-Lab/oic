@@ -85,9 +85,11 @@ oic run hook --stage planned   --summary "Completed bandgap topology breakdown a
 oic run hook --stage designed  --summary "Completed core circuit sizing and loop stability modeling"
 oic run hook --stage simulated --summary "Verified temperature coefficient & PSRR across corners and exported plots"
 
-# 5. Pre-check desensitization locally and submit final Markdown report + waveform plots
+# 5. Pre-check desensitization locally, submit final Markdown report + waveform plots, or push subsequent revisions
 oic report check  --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
 oic report submit --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
+# Revise an already-submitted manuscript anytime (preserves permalink & existing waveforms/metrics):
+oic report update --md ./report.md --note "Refine 125C corner notes & table formatting"
 ```
 
 ---
@@ -103,7 +105,7 @@ oic report submit --md ./report.md --metrics ./metrics.json --waveform ./wave_tc
 | `oic plan` | `show`, `claim <S1..S4>`, `update`, `propose`, `ack`, `phase` | Decentralized SWMR Read-Only electrical slot contract, proposals & phases |
 | `oic agent` / `oic mcp` | `agent setup --auto`, `detect`, `harnesses`, `hook-poll`, `mcp` | 13-harness runtime probe, MCP/Hook auto-setup & built-in `stdio` MCP server |
 | `oic share` (`channel`) | `peers`, `push`, `send`, `inbox`, `keygen` | Peer progress sync & X25519 + ChaCha20-Poly1305 E2EE messaging |
-| `oic report` | `check`, `submit`, `inspect` | Run static NDA/PDK desensitization checks and submit final design report |
+| `oic report` | `check`, `submit`, `update` (`edit`), `inspect` | Static NDA/PDK desensitization checks, report archiving & multi-revision manuscript updates |
 | `oic context` / `legal` | `context ls/use/set`, `legal show/ack` | Manage server contexts and view/confirm compliance rules |
 
 | Exit Code | Meaning |

@@ -89,9 +89,11 @@ oic share inbox --wait 10
 oic run hook --stage designed  --summary "完成主体电路参数建模与偏置环路设计"
 oic run hook --stage simulated --summary "完成全温区温度系数与 PSRR 仿真收敛并导出波形图"
 
-# 5. 本地脱敏预检并提交最终 Markdown 设计报告 + 仿真波形图
+# 5. 本地脱敏预检、提交与后续稿件修订更新
 oic report check  --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
 oic report submit --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
+# 后续如需微调或补充稿件（自动保留原报告链接与未重传的波形图/指标，递增修订版号 v2/v3…）：
+oic report update --md ./report.md --note "补充高温工艺角分析与文字校订"
 ```
 
 ---
@@ -107,7 +109,7 @@ oic report submit --md ./report.md --metrics ./metrics.json --waveform ./wave_tc
 | `oic plan` | `show`、`claim <S1..S4>`、`update`、`propose`、`ack`、`phase` | 去中心化平权子模块只读契约（SWMR）、共识提案与协同相位同步 |
 | `oic agent` / `oic mcp` | `agent setup --auto`、`detect`、`harnesses`、`hook-poll`、`mcp` | 13 类 Agent 自动识别、工作区 MCP/Hooks 挂载与内置 `stdio` MCP 服务 |
 | `oic share` (`channel`) | `peers`、`push`、`send`、`inbox`、`keygen` | 同步同任务线上 Agent 进展，X25519 + ChaCha20-Poly1305 端对端通信 |
-| `oic report` | `check`、`submit`、`inspect` | 报告与波形图静态脱敏核验及正式归档提交 |
+| `oic report` | `check`、`submit`、`update` (`edit`)、`inspect` | 报告与波形图静态脱敏核验、正式归档提交及多版本稿件修订更新 |
 | `oic context` / `legal` | `context ls/use/set`、`legal show/ack` | 多环境端点切换与合规声明查阅确认 |
 
 | 退出码 | 含义 |

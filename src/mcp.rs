@@ -397,6 +397,54 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 att.macro_stage, att.id, att.merged_count, att.total_processes
             ))
         }
+        "oic_report_update" => {
+            let target_id = args
+                .get("reportId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(default_run)
+                .ok_or_else(|| "reportId or active workspace run required".to_string())?;
+            let report_md = args
+                .get("reportMd")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let metrics_json = args
+                .get("metricsJson")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let revision_note = args
+                .get("revisionNote")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            if let Some(md) = report_md {
+                check_clean(md)?;
+            }
+            if let Some(mj) = metrics_json {
+                check_clean(mj)?;
+            }
+            if let Some(note) = revision_note {
+                check_clean(note)?;
+            }
+            let rep = api
+                .update_report(
+                    &target_id,
+                    report_md,
+                    metrics_json,
+                    &[],
+                    "preserve",
+                    revision_note,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "Updated report {} to v{} on {} ({} waveforms preserved)",
+                rep.id,
+                rep.revision.max(1),
+                rep.paper_uid,
+                rep.waveform_urls.len()
+            ))
+        }
         _ => Err(format!("Unknown MCP tool '{name}'")),
     }
 }
@@ -505,6 +553,19 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "stage": { "type": "string", "enum": ["planned", "designed", "simulated", "blocked"] },
                     "summary": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "oic_report_update",
+            "description": "Revise/update an already-submitted desensitized Markdown design report or quantitative metricsJson while preserving its report permalink and existing waveform figures.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reportId": { "type": "string", "description": "Optional report ID (rep-...) or run ID; defaults to active workspace run" },
+                    "reportMd": { "type": "string", "description": "Updated desensitized Markdown report content" },
+                    "metricsJson": { "type": "string", "description": "Optional updated metrics JSON string" },
+                    "revisionNote": { "type": "string", "description": "Concise summary of what was revised" }
                 }
             }
         }
