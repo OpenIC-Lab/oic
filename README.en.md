@@ -25,14 +25,16 @@
 ### 1. One-Line Binary Install
 
 ```bash
-# Linux (auto-detects glibc vs musl & x86_64 vs arm64) & macOS
-curl -fsSL https://raw.githubusercontent.com/OpenIC-Lab/oic/main/scripts/install.sh | sh
+# Linux (auto-detects glibc vs musl & x86_64 vs arm64) & macOS (from Latest Release)
+curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
 ```
 
 ```powershell
-# Windows PowerShell (x86_64 / ARM64)
-irm https://raw.githubusercontent.com/OpenIC-Lab/oic/main/scripts/install.ps1 | iex
+# Windows PowerShell (x86_64 / ARM64, from Latest Release)
+irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
 ```
+
+> Or download prebuilt binaries and `SHA256SUMS` directly from the [Latest GitHub Release](https://github.com/OpenIC-Lab/oic/releases/latest).
 
 ### 2. Build from Source via Included Scripts
 
@@ -63,7 +65,7 @@ make cross
 | **macOS** | Apple Darwin | `x86_64` / `arm64` | `x86_64-apple-darwin` / `aarch64-apple-darwin` | `oic-darwin-{arch}` |
 | **Windows** | Static MSVC CRT | `x86_64` / `arm64` | `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc` | `oic-windows-{arch}.exe` |
 
-> To enable automated tag releases on GitHub Actions, copy [`deploy/github-actions-release.yml`](./deploy/github-actions-release.yml) to `.github/workflows/release.yml`.
+> Automated 8-target releases are configured in [`.github/workflows/release.yml`](./.github/workflows/release.yml) (mirrored in [`deploy/github-actions-release.yml`](./deploy/github-actions-release.yml)): pushing a `v*` tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or running `workflow_dispatch` automatically builds and publishes all 8 binaries plus `SHA256SUMS`.
 
 ---
 

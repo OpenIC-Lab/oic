@@ -5,17 +5,31 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0). Leave empty for dry-run CI build only."
+        required: false
+        type: string
+      prerelease:
+        description: "Mark the GitHub Release as a pre-release"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   build-linux:
+    name: Linux (${{ matrix.artifact }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Linux glibc (pinned to glibc >= 2.17 via zigbuild for broad CentOS 7 / RHEL 7 / Ubuntu EDA servers)
+          # Linux glibc (pinned to glibc >= 2.17 via zigbuild for CentOS 7 / RHEL 7 / Ubuntu EDA servers)
           - target: x86_64-unknown-linux-gnu
             zig_target: x86_64-unknown-linux-gnu.2.17
             artifact: oic-linux-x86_64-gnu
@@ -35,25 +49,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: goto-bus-stop/setup-zig@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-${{ matrix.target }}
+      - uses: mlugg/setup-zig@v2
         with:
           version: 0.13.0
       - uses: taiki-e/install-action@cargo-zigbuild
       - name: Run unit tests
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: cargo test
+        run: cargo test --locked
       - name: Build ${{ matrix.artifact }}
         run: |
-          cargo zigbuild --release --target ${{ matrix.zig_target }}
+          cargo zigbuild --release --locked --target ${{ matrix.zig_target }}
           mkdir -p dist
           cp target/${{ matrix.target }}/release/oic dist/${{ matrix.artifact }}
           chmod +x dist/${{ matrix.artifact }}
+          file dist/${{ matrix.artifact }}
+      - name: Smoke test ${{ matrix.artifact }}
+        if: startsWith(matrix.target, 'x86_64-')
+        run: ./dist/${{ matrix.artifact }} --version
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
 
   build-macos:
+    name: macOS (${{ matrix.artifact }})
     strategy:
       fail-fast: false
       matrix:
@@ -68,18 +91,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-${{ matrix.target }}
       - name: Build ${{ matrix.artifact }}
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
-          cargo build --release --target ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }}
           mkdir -p dist
           cp target/${{ matrix.target }}/release/oic dist/${{ matrix.artifact }}
           chmod +x dist/${{ matrix.artifact }}
+          file dist/${{ matrix.artifact }}
+      - name: Smoke test ${{ matrix.artifact }}
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: ./dist/${{ matrix.artifact }} --version
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
 
   build-windows:
+    name: Windows (${{ matrix.artifact }})
     strategy:
       fail-fast: false
       matrix:
@@ -94,30 +128,122 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-${{ matrix.target }}
+      - name: Ensure LLVM clang is on PATH for ARM64 ring assembly
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            $candidates = @("C:\Program Files\LLVM\bin") + @(
+              Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin" -Directory -ErrorAction SilentlyContinue |
+                Select-Object -ExpandProperty FullName
+            )
+            foreach ($dir in $candidates) {
+              if (Test-Path (Join-Path $dir "clang.exe")) {
+                Write-Host "Adding LLVM directory to GITHUB_PATH: $dir"
+                Add-Content -Path $env:GITHUB_PATH -Value $dir
+                break
+              }
+            }
+          }
       - name: Build ${{ matrix.artifact }}
         shell: pwsh
         run: |
-          cargo build --release --target ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }}
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/oic.exe" "dist/${{ matrix.artifact }}"
+      - name: Smoke test ${{ matrix.artifact }}
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: .\dist\${{ matrix.artifact }} --version
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
 
   release:
+    name: Publish GitHub Release
     needs: [build-linux, build-macos, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS
+      - name: Verify all 8 target binaries and generate SHA256SUMS
         run: |
           cd artifacts
-          sha256sum * > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+          ls -lh oic-*
+          count=$(ls -1 oic-* | wc -l | tr -d ' ')
+          if [ "$count" -ne 8 ]; then
+            echo "error: expected 8 release binaries, found $count" >&2
+            exit 1
+          fi
+          sha256sum oic-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload combined bundle artifact
+        uses: actions/upload-artifact@v4
         with:
-          files: artifacts/*
+          name: oic-release-bundle
+          path: |
+            artifacts/*
+            scripts/install.sh
+            scripts/install.ps1
+          if-no-files-found: error
+      - name: Resolve release tag metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG=""
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${INPUT_PRERELEASE}" == "true" || "${TAG}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create or update GitHub Release
+        if: steps.meta.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: oic ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ### Quick Install (Latest Release)
+
+            **Linux (`glibc >= 2.17` / `musl` static, `x86_64` & `arm64`) / macOS (`x86_64` & `Apple Silicon arm64`)**
+            ```bash
+            curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
+            ```
+
+            **Windows PowerShell (`x86_64` & `ARM64`, static MSVC CRT)**
+            ```powershell
+            irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
+            ```
+          files: |
+            artifacts/oic-linux-x86_64-gnu
+            artifacts/oic-linux-aarch64-gnu
+            artifacts/oic-linux-x86_64-musl
+            artifacts/oic-linux-aarch64-musl
+            artifacts/oic-darwin-x86_64
+            artifacts/oic-darwin-aarch64
+            artifacts/oic-windows-x86_64.exe
+            artifacts/oic-windows-aarch64.exe
+            artifacts/SHA256SUMS
+            scripts/install.sh
+            scripts/install.ps1

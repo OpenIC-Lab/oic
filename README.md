@@ -25,14 +25,16 @@
 ### 1. 一键安装预编译二进制
 
 ```bash
-# Linux (自动识别 glibc / musl 与 x86_64 / arm64) & macOS
-curl -fsSL https://raw.githubusercontent.com/OpenIC-Lab/oic/main/scripts/install.sh | sh
+# Linux (自动识别 glibc / musl 与 x86_64 / arm64) & macOS（直接拉取最新 Release）
+curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
 ```
 
 ```powershell
-# Windows PowerShell (x86_64 / ARM64)
-irm https://raw.githubusercontent.com/OpenIC-Lab/oic/main/scripts/install.ps1 | iex
+# Windows PowerShell (x86_64 / ARM64，直接拉取最新 Release)
+irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
 ```
+
+> 也可直接在 [GitHub Releases 最新版页面](https://github.com/OpenIC-Lab/oic/releases/latest) 手动下载对应平台的预编译二进制与 `SHA256SUMS` 校验文件。
 
 ### 2. 使用仓库编译脚本从源码构建
 
@@ -63,7 +65,7 @@ make cross
 | **macOS** | Apple Darwin | `x86_64` / `arm64` | `x86_64-apple-darwin` / `aarch64-apple-darwin` | `oic-darwin-{arch}` |
 | **Windows** | 静态 MSVC CRT | `x86_64` / `arm64` | `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc` | `oic-windows-{arch}.exe` |
 
-> 如需在 GitHub Actions 中开启 Tag 自动发版，可将 [`deploy/github-actions-release.yml`](./deploy/github-actions-release.yml) 复制到 `.github/workflows/release.yml`。
+> 仓库已配置 GitHub Actions 自动发版工作流 [`.github/workflows/release.yml`](./.github/workflows/release.yml)（备份模板同步保留于 [`deploy/github-actions-release.yml`](./deploy/github-actions-release.yml)）：推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）或在 Actions 页面手动触发 `workflow_dispatch`，即可自动并行构建并发布全部 8 个目标二进制与 `SHA256SUMS`。
 
 ---
 
