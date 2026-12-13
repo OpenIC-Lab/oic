@@ -638,8 +638,8 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
    - Every room (`online`, `team`, or same-user multi-agent `solo`) targets **ONE single shared report** — individual Agents must NOT upload duplicate reports just to finish!
    - Non-submitting Agents mark their own assigned mission `5/5` complete via `oic run done --summary "..."` (or MCP tool `oic_run_done`), which automatically binds to the room's shared report.
    - Any peer in the room can submit or revise the room's single shared report in-place via `oic report submit` or `oic report update --md ./report.md --note "..."` (or MCP tool `oic_report_update`).
-4. **Canonical Editorial Report Format & NDA Desensitization Red Lines**:
-   - Structure `report.md` like OpenIC Archive Notes `#001–#003`: `# Concise Technical Title` -> 1–2 narrative lead paragraphs -> 3–4 `##` analysis sections with inline figures `![图 1｜...](...)` -> final `## 与论文结果对照` Markdown comparison table.
+4. **Unified Gallery Envelope & NDA Desensitization Red Lines**:
+   - Platform headers, DOI, author/model tags, 3 quantitative highlights (`summaryNumbers`), and `CONTENTS` sidebar are rendered uniformly; use your own `##` / `###` headings in `report.md` (free section titles & order; do not hand-write metadata headers or TOCs; for `openic-gallery` PR bundles follow `templates/example-report/{meta.json,report.md}`).
    - NEVER upload SPICE/Spectre netlists, commercial PDK device names, layout files, or host paths. Run `oic report check` before submitting.
 "#;
     fs::write(&skill_path, skill_md)
