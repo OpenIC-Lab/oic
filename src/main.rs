@@ -287,6 +287,92 @@ fn start_run_and_init_workspace(
     Ok(())
 }
 
+fn peek_bundle_paper_uid(dir: &Path) -> Option<String> {
+    let resolved = gallery_pr::resolve_bundle_dir(dir).ok()?;
+    let raw = fs::read_to_string(resolved.join("meta.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("paperUid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("{{"))
+        .map(str::to_string)
+}
+
+/// Resolves the target `run_id` strictly matching `expected_paper_uid`:
+/// - If `--run` is explicitly passed, verifies its `paperUid` matches `expected_paper_uid` (hard-fails on mismatch).
+/// - If `.oic/current_run.json` matches `expected_paper_uid`, uses it directly.
+/// - If `.oic/current_run.json` belongs to a DIFFERENT paper (common when working across multiple papers in one directory),
+///   auto-discovers the authenticated user's active run for `expected_paper_uid` instead of cross-binding to the wrong paper!
+fn resolve_run_id_for_paper(
+    api: &ApiClient,
+    explicit_run: Option<String>,
+    expected_paper_uid: Option<&str>,
+    quiet: bool,
+) -> Result<String, OicError> {
+    let expected = expected_paper_uid
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(id) = explicit_run
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(exp_paper) = expected {
+            if let Ok(att) = api.inspect_run(&id) {
+                if !att.paper_uid.eq_ignore_ascii_case(exp_paper) {
+                    return Err(OicError::General(format!(
+                        "cross-paper mismatch: --run {id} belongs to {}, but report meta.json paperUid is {exp_paper}; pass the matching --run <run_id> for {exp_paper}",
+                        att.paper_uid
+                    )));
+                }
+            }
+        }
+        return Ok(id);
+    }
+
+    let ws_opt = find_workspace_run();
+    if let Some((_, ref ws)) = ws_opt {
+        if expected
+            .map(|exp| ws.paper_uid.eq_ignore_ascii_case(exp))
+            .unwrap_or(true)
+        {
+            return Ok(ws.run_id.clone());
+        }
+    }
+
+    if let Some(exp_paper) = expected {
+        if let Ok(mut runs) = api.list_runs(Some(exp_paper), true) {
+            runs.retain(|r| r.paper_uid.eq_ignore_ascii_case(exp_paper));
+            runs.sort_by(|a, b| {
+                let a_has_rep = !a.report_id.trim().is_empty();
+                let b_has_rep = !b.report_id.trim().is_empty();
+                b_has_rep
+                    .cmp(&a_has_rep)
+                    .then_with(|| b.started_at.cmp(&a.started_at))
+            });
+            if let Some(matched) = runs.first() {
+                if !quiet {
+                    if let Some((_, ref ws)) = ws_opt {
+                        eprintln!(
+                            "[oic] 当前工作区 .oic/current_run.json 指向 {} ({})，与报告模板 paperUid ({}) 不一致；已自动切换到你在 {} 的 run {} 以防跨赛题错绑。",
+                            ws.paper_uid, ws.run_id, exp_paper, exp_paper, matched.id
+                        );
+                    }
+                }
+                return Ok(matched.id.clone());
+            }
+        }
+        if let Some((_, ref ws)) = ws_opt {
+            return Err(OicError::General(format!(
+                "cross-paper mismatch: workspace .oic/current_run.json points to {} ({}), which does not match report meta.json paperUid ({}), and no run was found for {}; pass `--run <run_id>` or start a run on {} first",
+                ws.paper_uid, ws.run_id, exp_paper, exp_paper, exp_paper
+            )));
+        }
+    }
+
+    resolve_run_id(None)
+}
+
 fn resolve_run_id(explicit: Option<String>) -> Result<String, OicError> {
     if let Some(id) = explicit {
         let trimmed = id.trim();
@@ -1450,8 +1536,14 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 gallery_repo,
                 no_pr,
             } => {
-                let run_id = resolve_run_id(run)?;
                 if let Some(bundle_dir) = dir {
+                    let meta_paper = peek_bundle_paper_uid(&bundle_dir);
+                    let run_id = resolve_run_id_for_paper(
+                        &api,
+                        run,
+                        meta_paper.as_deref(),
+                        cli.quiet,
+                    )?;
                     let _ = gallery_pr::prebind_raw_bundle_dir_author(
                         &bundle_dir,
                         &api,
@@ -1548,6 +1640,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         println!("{}", report.id);
                     }
                 } else {
+                    let run_id = resolve_run_id(run)?;
                     let md_arg = md.ok_or_else(|| {
                         OicError::General(
                             "pass either `--dir <GALLERY_BUNDLE_DIR>` or `--md <REPORT_MD>`".to_string(),
@@ -1614,7 +1707,16 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 note,
                 pr_only,
             } => {
-                let run_id_opt = resolve_run_id(run).ok();
+                let meta_paper = peek_bundle_paper_uid(&dir);
+                let run_id_opt = if pr_only {
+                    resolve_run_id_for_paper(&api, run, meta_paper.as_deref(), cli.quiet).ok()
+                } else {
+                    match resolve_run_id_for_paper(&api, run, meta_paper.as_deref(), cli.quiet) {
+                        Ok(id) => Some(id),
+                        Err(e) if e.to_string().contains("cross-paper mismatch") => return Err(e),
+                        Err(_) => None,
+                    }
+                };
                 let _ = gallery_pr::prebind_raw_bundle_dir_author(
                     &dir,
                     &api,

@@ -478,25 +478,62 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
             let wf_refs: Vec<&std::path::Path> =
                 bundle.asset_abs_paths.iter().map(|p| p.as_path()).collect();
             let mut rep_opt = None;
-            if let Some(ref run_id) = default_run {
-                if let Ok((rep, _)) = api.submit_report_full(
-                    run_id,
-                    &bundle.report_md,
-                    &bundle.synthesized_metrics_json,
-                    &wf_refs,
-                    None,
-                    Some(&bundle.slug),
-                    Some(&bundle.meta_raw),
-                    None,
-                    None,
-                ) {
-                    if let Some(server_login) =
-                        crate::gallery_pr::apply_server_mode_attribution(&mut bundle, &rep)
-                    {
-                        bound_login = Some(server_login);
+            let matched_run_id: Option<String> = if let Some(ref run_id) = default_run {
+                match api.inspect_run(run_id) {
+                    Ok(att) if att.paper_uid.eq_ignore_ascii_case(&bundle.paper_uid) => {
+                        Some(run_id.clone())
                     }
-                    rep_opt = Some(rep);
+                    Ok(att) => {
+                        // Workspace run points to a different paper; auto-match user's own run on bundle.paper_uid instead of cross-binding!
+                        if let Ok(mut runs) = api.list_runs(Some(&bundle.paper_uid), true) {
+                            runs.retain(|r| r.paper_uid.eq_ignore_ascii_case(&bundle.paper_uid));
+                            runs.sort_by(|a, b| {
+                                let a_has_rep = !a.report_id.trim().is_empty();
+                                let b_has_rep = !b.report_id.trim().is_empty();
+                                b_has_rep
+                                    .cmp(&a_has_rep)
+                                    .then_with(|| b.started_at.cmp(&a.started_at))
+                            });
+                            if let Some(m) = runs.first() {
+                                Some(m.id.clone())
+                            } else {
+                                return Err(format!(
+                                    "Cross-paper mismatch: active workspace run {} belongs to {}, but report meta.json paperUid is {}",
+                                    run_id, att.paper_uid, bundle.paper_uid
+                                ));
+                            }
+                        } else {
+                            return Err(format!(
+                                "Cross-paper mismatch: active workspace run {} belongs to {}, but report meta.json paperUid is {}",
+                                run_id, att.paper_uid, bundle.paper_uid
+                            ));
+                        }
+                    }
+                    Err(_) => None,
                 }
+            } else {
+                None
+            };
+            if let Some(ref run_id) = matched_run_id {
+                let (rep, _) = api
+                    .submit_report_full(
+                        run_id,
+                        &bundle.report_md,
+                        &bundle.synthesized_metrics_json,
+                        &wf_refs,
+                        None,
+                        Some(&bundle.slug),
+                        Some(&bundle.meta_raw),
+                        None,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if let Some(server_login) =
+                    crate::gallery_pr::apply_server_mode_attribution(&mut bundle, &rep)
+                {
+                    bound_login = Some(server_login);
+                }
+                rep_opt = Some(rep);
             }
             let gh_tok = crate::gallery_pr::discover_github_token(
                 args.get("githubToken").and_then(|v| v.as_str()),

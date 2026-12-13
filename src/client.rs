@@ -1,6 +1,49 @@
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+static WARNED_OUTDATED_VERSION: AtomicBool = AtomicBool::new(false);
+
+fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64)> {
+    let clean = v.trim().trim_start_matches('v').split('-').next()?.trim();
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_semver_triple(latest), parse_semver_triple(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+fn maybe_warn_outdated_cli(latest_header: Option<&str>) {
+    let latest = match latest_header.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v.trim_start_matches('v'),
+        None => return,
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    if !is_newer_version(latest, current) {
+        return;
+    }
+    if WARNED_OUTDATED_VERSION
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    #[cfg(windows)]
+    let cmd = "irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex";
+    #[cfg(not(windows))]
+    let cmd = "curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh";
+    eprintln!(
+        "[oic] 检测到新版本 v{latest}（当前 v{current}），建议先更新以获得最新防错绑与撤稿保护：{cmd}"
+    );
+}
 
 use reqwest::blocking::{multipart, Client, RequestBuilder, Response};
 use reqwest::StatusCode;
@@ -94,6 +137,12 @@ impl ApiClient {
     }
 
     fn decode_response<T: DeserializeOwned>(resp: Response) -> Result<T, OicError> {
+        let latest_cli = resp
+            .headers()
+            .get("x-oic-latest-version")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        maybe_warn_outdated_cli(latest_cli.as_deref());
         let status = resp.status();
         let body = resp
             .text()
@@ -909,5 +958,20 @@ impl ApiClient {
         if let Ok(req) = authed_req {
             let _ = req.send();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_versions_for_outdated_cli_warning() {
+        assert!(is_newer_version("0.1.5", "0.1.4"));
+        assert!(is_newer_version("v0.2.0", "0.1.9"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("0.1.5", "0.1.5"));
+        assert!(!is_newer_version("0.1.4", "0.1.5"));
+        assert!(!is_newer_version("invalid", "0.1.5"));
     }
 }
