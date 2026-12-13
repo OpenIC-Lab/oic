@@ -421,6 +421,84 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 }
             ))
         }
+        "oic_report_init" => {
+            let paper = args
+                .get("paperUid")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or(default_paper);
+            let slug = args.get("slug").and_then(|v| v.as_str());
+            let out_dir = args
+                .get("outDir")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from);
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let (dir_path, tpl) = crate::gallery_pr::init_template_directory(
+                api,
+                paper.as_deref(),
+                default_run.as_deref(),
+                slug,
+                out_dir.as_deref(),
+                force,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "Initialized openic-gallery template #{} at {}",
+                tpl.note_number,
+                dir_path.display()
+            ))
+        }
+        "oic_report_pr" => {
+            let dir_str = args
+                .get("dir")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "dir is required (path to <slug> template directory)".to_string())?;
+            let dir_path = std::path::PathBuf::from(dir_str);
+            let (bundle, violations) =
+                crate::gallery_pr::validate_bundle_dir(&dir_path).map_err(|e| e.to_string())?;
+            if !violations.is_empty() {
+                return Err(format!(
+                    "Desensitization blocked sensitive content: {}",
+                    violations[0].message
+                ));
+            }
+            let wf_refs: Vec<&std::path::Path> =
+                bundle.asset_abs_paths.iter().map(|p| p.as_path()).collect();
+            let mut rep_opt = None;
+            if let Some(ref run_id) = default_run {
+                if let Ok((rep, _)) = api.submit_report_full(
+                    run_id,
+                    &bundle.report_md,
+                    &bundle.synthesized_metrics_json,
+                    &wf_refs,
+                    None,
+                    Some(&bundle.slug),
+                    Some(&bundle.meta_raw),
+                    None,
+                    None,
+                ) {
+                    rep_opt = Some(rep);
+                }
+            }
+            let gh_tok = crate::gallery_pr::discover_github_token(
+                args.get("githubToken").and_then(|v| v.as_str()),
+            )
+            .ok_or_else(|| {
+                "GitHub token required (`githubToken`, `GITHUB_TOKEN`, or `gh auth login`)"
+                    .to_string()
+            })?;
+            let pr =
+                crate::gallery_pr::submit_github_pull_request(&bundle, &gh_tok, None)
+                    .map_err(|e| e.to_string())?;
+            if let Some(ref rep) = rep_opt {
+                let _ = api.attach_report_pr(&rep.id, &bundle.slug, &pr.pr_url, pr.pr_number);
+            }
+            Ok(format!(
+                "Published pending preview & opened PR #{} -> {}",
+                pr.pr_number, pr.pr_url
+            ))
+        }
         "oic_report_update" => {
             let target_id = args
                 .get("reportId")
@@ -587,6 +665,31 @@ fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "summary": { "type": "string", "description": "Concise redacted completion summary" }
+                }
+            }
+        },
+        {
+            "name": "oic_report_init",
+            "description": "Initialize a local report bundle directory (<out>/<slug>/{meta.json, report.md, assets/}) from the official OpenIC-Lab/openic-gallery template pre-filled with challenge & run metadata.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paperUid": { "type": "string" },
+                    "slug": { "type": "string", "description": "Optional lowercase hyphenated directory slug" },
+                    "outDir": { "type": "string", "description": "Optional parent output directory (default ./gallery-report)" },
+                    "force": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "oic_report_pr",
+            "description": "Validate a filled openic-gallery template bundle directory, publish the pending online preview (syncing room peers to 5/5), and open/update a Pull Request on OpenIC-Lab/openic-gallery.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["dir"],
+                "properties": {
+                    "dir": { "type": "string", "description": "Path to <slug> directory containing meta.json, report.md, and assets/" },
+                    "githubToken": { "type": "string", "description": "Optional GitHub token (auto-detects GITHUB_TOKEN / gh auth token if omitted)" }
                 }
             }
         },

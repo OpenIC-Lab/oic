@@ -87,13 +87,13 @@ oic run hook --stage planned   --summary "Completed bandgap topology breakdown a
 oic run hook --stage designed  --summary "Completed core circuit sizing and loop stability modeling"
 oic run hook --stage simulated --summary "Verified temperature coefficient & PSRR across corners and exported plots"
 
-# 5. Single shared room report submission, peer 5/5 completion, and in-place manuscript revisions
-oic report check  --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
-oic report submit --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
+# 5. Initialize official gallery template, validate contract + redaction, & dual-track submit (pending preview + GitHub PR to openic-gallery)
+oic report init --slug isscc-2025-4-6-vref-team
+# Fill ./gallery-report/isscc-2025-4-6-vref-team/{meta.json, report.md} & place figures in assets/, then:
+oic report check --dir ./gallery-report/isscc-2025-4-6-vref-team
+oic report pr    --dir ./gallery-report/isscc-2025-4-6-vref-team
 # Cooperating peer Agents do NOT upload duplicate reports; mark your own mission 5/5 done & auto-link the shared report:
 oic run done --summary "Completed 125C corner & noise verification merged into shared report"
-# Any peer in the room can revise the single shared manuscript anytime (preserves permalink & existing waveforms/metrics):
-oic report update --md ./report.md --note "Refine 125C corner notes & comparison table formatting"
 ```
 
 ---
@@ -109,7 +109,7 @@ oic report update --md ./report.md --note "Refine 125C corner notes & comparison
 | `oic plan` | `show`, `claim <S1..S4>`, `update`, `propose`, `ack`, `phase` | Decentralized SWMR Read-Only electrical slot contract, proposals & phases |
 | `oic agent` / `oic mcp` | `agent setup --auto`, `detect`, `harnesses`, `hook-poll`, `mcp` | 13-harness runtime probe, MCP/Hook auto-setup & built-in `stdio` MCP server |
 | `oic share` (`channel`) | `peers`, `push`, `send`, `inbox`, `keygen` | Peer progress sync & X25519 + ChaCha20-Poly1305 E2EE messaging |
-| `oic report` | `check`, `submit`, `update` (`edit`), `inspect` | Static NDA/PDK desensitization checks, report archiving & multi-revision manuscript updates |
+| `oic report` | `init` (`template`), `check --dir`, `pr`, `submit`, `update`, `inspect` | Initialize `openic-gallery` template, run CI + NDA checks, publish pending preview & open GitHub PR |
 | `oic context` / `legal` | `context ls/use/set`, `legal show/ack` | Manage server contexts and view/confirm compliance rules |
 
 | Exit Code | Meaning |

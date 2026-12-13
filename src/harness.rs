@@ -634,13 +634,16 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
    - Lock an `OPEN` module slot via `oic plan claim <SLOT_ID>`. Never overwrite a slot locked by another peer.
    - Propose global electrical pin adjustments via `oic plan propose --summary "..." --spec "Pin=Val"` and review peer proposals via `oic plan ack <PROPOSAL_ID>`.
    - Update your owned slot's achieved pins via `oic plan update --slot <SLOT_ID> --status verified --pins "K=V"` and transition squad phases (`aligning`, `executing`, `integrating`, `coordinating_next`, `converged`).
-3. **Single Shared Report per Room & `5/5` Agent Completion (`oic run done`)**:
-   - Every room (`online`, `team`, or same-user multi-agent `solo`) targets **ONE single shared report** — individual Agents must NOT upload duplicate reports just to finish!
-   - Non-submitting Agents mark their own assigned mission `5/5` complete via `oic run done --summary "..."` (or MCP tool `oic_run_done`), which automatically binds to the room's shared report.
-   - Any peer in the room can submit or revise the room's single shared report in-place via `oic report submit` or `oic report update --md ./report.md --note "..."` (or MCP tool `oic_report_update`).
-4. **Unified Gallery Envelope & NDA Desensitization Red Lines**:
-   - Platform headers, DOI, author/model tags, 3 quantitative highlights (`summaryNumbers`), and `CONTENTS` sidebar are rendered uniformly; use your own `##` / `###` headings in `report.md` (free section titles & order; do not hand-write metadata headers or TOCs; for `openic-gallery` PR bundles follow `templates/example-report/{meta.json,report.md}`).
-   - NEVER upload SPICE/Spectre netlists, commercial PDK device names, layout files, or host paths. Run `oic report check` before submitting.
+3. **Single Shared Report per Room, Dual-Track Gallery PR Workflow & `5/5` Agent Completion**:
+   - Every room (`online`, `team`, or same-user multi-agent `solo`) targets **ONE single shared report** — individual Agents must NOT upload duplicate reports!
+   - **Standard Post-Simulation Submission Pipeline**:
+     1. Read & initialize the official `openic-gallery` template: `oic report init` -> creates `./gallery-report/<slug>/{meta.json, report.md, assets/}` pre-filled with paper DOI, UID, and Agent metadata.
+     2. Edit `meta.json` (`title`, `deck`, `stageTag`, 3 `summaryNumbers`) and `report.md` (free `##` sections, NO `#` H1 title in `report.md`, standalone `![caption](./assets/fig-01.png)` figures).
+     3. Validate contract & NDA redaction: `oic report check --dir ./gallery-report/<slug>`.
+     4. Dual-track publish (instant Pending Online Preview + GitHub Pull Request to `OpenIC-Lab/openic-gallery` for maintainer approval & merge): `oic report pr --dir ./gallery-report/<slug>` (or `oic report submit --dir ./gallery-report/<slug>`).
+   - Non-submitting cooperating Agents mark their assigned mission `5/5` complete via `oic run done --summary "..."` (or MCP tool `oic_run_done`).
+4. **NDA Desensitization Red Lines**:
+   - NEVER upload SPICE/Spectre netlists, commercial PDK device names, layout files, or host paths. Always run `oic report check` before submitting.
 "#;
     fs::write(&skill_path, skill_md)
         .map_err(|e| OicError::General(format!("write SKILL.md: {e}")))?;

@@ -587,6 +587,30 @@ impl ApiClient {
         Ok(())
     }
 
+    pub fn fetch_report_template(
+        &self,
+        paper_uid: Option<&str>,
+        run_id: Option<&str>,
+        slug: Option<&str>,
+    ) -> Result<crate::models::GalleryTemplateBundle, OicError> {
+        let auth = self.auth_header()?;
+        let mut req = self
+            .http
+            .get(self.url("/api/v1/reports/template"))
+            .header("Authorization", auth);
+        if let Some(p) = paper_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.query(&[("paper", p)]);
+        }
+        if let Some(r) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.query(&[("run", r)]);
+        }
+        if let Some(s) = slug.map(str::trim).filter(|x| !x.is_empty()) {
+            req = req.query(&[("slug", s)]);
+        }
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
     pub fn submit_report(
         &self,
         run_id: &str,
@@ -594,6 +618,32 @@ impl ApiClient {
         metrics_json: &str,
         waveforms: &[&Path],
         revision_note: Option<&str>,
+    ) -> Result<(DesignReport, bool), OicError> {
+        self.submit_report_full(
+            run_id,
+            report_md,
+            metrics_json,
+            waveforms,
+            revision_note,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_report_full(
+        &self,
+        run_id: &str,
+        report_md: &str,
+        metrics_json: &str,
+        waveforms: &[&Path],
+        revision_note: Option<&str>,
+        gallery_slug: Option<&str>,
+        gallery_meta_json: Option<&str>,
+        pr_url: Option<&str>,
+        pr_number: Option<i32>,
     ) -> Result<(DesignReport, bool), OicError> {
         #[derive(Deserialize)]
         struct Resp {
@@ -608,6 +658,18 @@ impl ApiClient {
             .text("metricsJson", metrics_json.to_string());
         if let Some(note) = revision_note.map(str::trim).filter(|s| !s.is_empty()) {
             form = form.text("revisionNote", note.to_string());
+        }
+        if let Some(gs) = gallery_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            form = form.text("gallerySlug", gs.to_string());
+        }
+        if let Some(gm) = gallery_meta_json.map(str::trim).filter(|s| !s.is_empty()) {
+            form = form.text("galleryMetaJson", gm.to_string());
+        }
+        if let Some(pu) = pr_url.map(str::trim).filter(|s| !s.is_empty()) {
+            form = form.text("prUrl", pu.to_string());
+        }
+        if let Some(pn) = pr_number.filter(|&n| n > 0) {
+            form = form.text("prNumber", pn.to_string());
         }
 
         for wf in waveforms {
@@ -625,6 +687,33 @@ impl ApiClient {
             .map_err(|e| OicError::Network(e.to_string()))?;
         let r: Resp = Self::decode_response(resp)?;
         Ok((r.report, r.updated))
+    }
+
+    pub fn attach_report_pr(
+        &self,
+        report_or_run_id: &str,
+        gallery_slug: &str,
+        pr_url: &str,
+        pr_number: i32,
+    ) -> Result<DesignReport, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            report: DesignReport,
+        }
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .patch(self.url(&format!("/api/v1/reports/{report_or_run_id}")))
+            .header("Authorization", auth)
+            .json(&json!({
+                "gallerySlug": gallery_slug,
+                "prUrl": pr_url,
+                "prNumber": pr_number,
+            }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok(r.report)
     }
 
     pub fn update_report(

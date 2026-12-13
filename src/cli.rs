@@ -380,11 +380,33 @@ pub enum RunCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum ReportCommands {
-    /// Perform local (& optional remote) static desensitization check (returns exit code 4 on violation)
-    Check {
-        /// Path to Markdown design report (pass `-` to read from stdin)
+    /// Initialize a standardized report bundle (`<out>/<slug>/{meta.json, report.md, assets/}`) from the official `openic-gallery` template
+    #[command(visible_alias = "template")]
+    Init {
+        /// Paper UID (defaults to active `.oic/current_run.json` paper)
         #[arg(long)]
-        md: String,
+        paper: Option<String>,
+        /// Explicit run ID (defaults to active `.oic/current_run.json` run)
+        #[arg(long)]
+        run: Option<String>,
+        /// Optional custom report directory slug (`[a-z0-9-]+`, e.g. `jssc-2026-2821-comparator-9znz`)
+        #[arg(long)]
+        slug: Option<String>,
+        /// Output parent directory (creates `<out>/<slug>/`, default `./gallery-report`)
+        #[arg(short = 'o', long, visible_alias = "dir")]
+        out: Option<PathBuf>,
+        /// Overwrite existing `meta.json` / `report.md` if directory already exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Validate a template report directory (`--dir`) against `openic-gallery` CI rules & NDA redaction, or check standalone `--md`
+    Check {
+        /// Path to standardized template report directory (`<dir>/{meta.json, report.md, assets/}`)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Path to Markdown design report (pass `-` to read from stdin; optional when `--dir` is used)
+        #[arg(long)]
+        md: Option<String>,
         /// Optional path to metrics.json
         #[arg(long)]
         metrics: Option<PathBuf>,
@@ -395,14 +417,17 @@ pub enum ReportCommands {
         #[arg(long)]
         remote: bool,
     },
-    /// Run desensitization scan and submit (or re-submit/update) final report + metrics + waveform images
+    /// Dual-track submission: publish pending online preview (5/5) AND open a Pull Request to `OpenIC-Lab/openic-gallery` when `--dir` is provided
     Submit {
         /// Explicit run ID (defaults to .oic/current_run.json in current or parent directories)
         #[arg(long)]
         run: Option<String>,
-        /// Path to Markdown design report (pass `-` to read from stdin)
+        /// Path to standardized template report directory (`<dir>/{meta.json, report.md, assets/}`)
         #[arg(long)]
-        md: String,
+        dir: Option<PathBuf>,
+        /// Path to Markdown design report (pass `-` to read from stdin; optional when `--dir` is used)
+        #[arg(long)]
+        md: Option<String>,
         /// Optional path to metrics.json
         #[arg(long)]
         metrics: Option<PathBuf>,
@@ -412,6 +437,37 @@ pub enum ReportCommands {
         /// Optional concise revision note when updating an existing submission
         #[arg(long)]
         note: Option<String>,
+        /// GitHub Personal Access Token for opening Pull Request on `openic-gallery` (auto-detects `$GITHUB_TOKEN` / `$GH_TOKEN` / `gh auth token`)
+        #[arg(long, env = "OIC_GITHUB_TOKEN")]
+        github_token: Option<String>,
+        /// Target GitHub gallery repository (`owner/repo`)
+        #[arg(long, default_value = "OpenIC-Lab/openic-gallery")]
+        gallery_repo: String,
+        /// Only publish pending online preview on OpenIC without opening a GitHub Pull Request yet
+        #[arg(long)]
+        no_pr: bool,
+    },
+    /// Validate a template bundle (`--dir`), publish/sync pending online preview, and open/update a Pull Request to `OpenIC-Lab/openic-gallery`
+    #[command(visible_alias = "pull-request")]
+    Pr {
+        /// Path to standardized template report directory (`<dir>/{meta.json, report.md, assets/}`)
+        #[arg(long)]
+        dir: PathBuf,
+        /// Explicit run ID (defaults to `.oic/current_run.json` in current or parent directories)
+        #[arg(long)]
+        run: Option<String>,
+        /// GitHub Personal Access Token (auto-detects `$GITHUB_TOKEN` / `$GH_TOKEN` / `gh auth token`)
+        #[arg(long, env = "OIC_GITHUB_TOKEN")]
+        github_token: Option<String>,
+        /// Target GitHub gallery repository (`owner/repo`)
+        #[arg(long, default_value = "OpenIC-Lab/openic-gallery")]
+        repo: String,
+        /// Optional concise revision note
+        #[arg(long)]
+        note: Option<String>,
+        /// Only open/update the GitHub Pull Request without syncing the live preview to OpenIC server
+        #[arg(long)]
+        pr_only: bool,
     },
     /// Revise/update an already-submitted design report (Markdown, metrics, or waveforms) while preserving existing assets & permalink
     #[command(visible_alias = "edit", alias = "revise")]
@@ -848,6 +904,38 @@ mod tests {
                     stage: HookStage::Done,
                     ..
                 }
+            }
+        ));
+
+        let rep_init = Cli::try_parse_from([
+            "oic",
+            "report",
+            "init",
+            "--paper",
+            "JSSC-2026-2821",
+            "--slug",
+            "jssc-2026-2821-demo",
+        ])
+        .expect("should parse oic report init");
+        assert!(matches!(
+            rep_init.command,
+            Commands::Report {
+                action: ReportCommands::Init { .. }
+            }
+        ));
+
+        let rep_pr = Cli::try_parse_from([
+            "oic",
+            "report",
+            "pr",
+            "--dir",
+            "./gallery-report/jssc-2026-2821-demo",
+        ])
+        .expect("should parse oic report pr");
+        assert!(matches!(
+            rep_pr.command,
+            Commands::Report {
+                action: ReportCommands::Pr { .. }
             }
         ));
     }

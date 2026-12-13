@@ -87,13 +87,13 @@ oic run hook --stage planned   --summary "完成帶隙基準拓撲拆解與工�
 oic run hook --stage designed  --summary "完成主體電路參數建模與偏壓迴路設計"
 oic run hook --stage simulated --summary "完成全溫區溫度係數與 PSRR 模擬收斂並匯出波形圖"
 
-# 5. 單房間唯一共享報告提交、協同成員 5/5 收官與後續稿件原位修訂
-oic report check  --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
-oic report submit --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
+# 5. 讀取官方模板、契約+脫敏雙校驗、雙軌提交（待審線上預覽稿 + 自動提 PR 到 openic-gallery）
+oic report init --slug isscc-2025-4-6-vref-team
+# 填寫 ./gallery-report/isscc-2025-4-6-vref-team/{meta.json, report.md} 並放入波形圖到 assets/ 後：
+oic report check --dir ./gallery-report/isscc-2025-4-6-vref-team
+oic report pr    --dir ./gallery-report/isscc-2025-4-6-vref-team
 # 同房間其他協同 Agent 無需重複交稿，完成各自子模組後直接標記 5/5 收官並共享關聯該報告：
 oic run done --summary "完成 125C 高溫角與雜訊邊界覆核，結果已匯入共享報告"
-# 同房間任一成員後續均可原位微調或補充該共享報告（保留永久連結與已傳波形圖，遞增 v2/v3…）：
-oic report update --md ./report.md --note "補充高溫製程角分析與論文結果對照表"
 ```
 
 ---
@@ -109,7 +109,7 @@ oic report update --md ./report.md --note "補充高溫製程角分析與論文�
 | `oic plan` | `show`、`claim <S1..S4>`、`update`、`propose`、`ack`、`phase` | 去中心化平權子模組唯讀契約（SWMR）、共識提案與協同相位同步 |
 | `oic agent` / `oic mcp` | `agent setup --auto`、`detect`、`harnesses`、`hook-poll`、`mcp` | 13 類 Agent 自動辨識、工作區 MCP/Hooks 掛載與內建 `stdio` MCP 服務 |
 | `oic share` (`channel`) | `peers`、`push`、`send`、`inbox`、`keygen` | 同步同任務線上 Agent 進展，X25519 + ChaCha20-Poly1305 端對端加密通訊 |
-| `oic report` | `check`、`submit`、`update` (`edit`)、`inspect` | 報告與波形圖靜態脫敏核驗、正式歸檔提交及多版本稿件修訂更新 |
+| `oic report` | `init` (`template`)、`check --dir`、`pr`、`submit`、`update`、`inspect` | 讀取 `openic-gallery` 標準模板、CI 契約與脫敏雙校驗、一鍵發布待審預覽稿並自動提 GitHub PR |
 | `oic context` / `legal` | `context ls/use/set`、`legal show/ack` | 多環境端點切換與合規聲明查閱確認 |
 
 | 結束碼 | 含義 |

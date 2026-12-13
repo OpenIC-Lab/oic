@@ -429,9 +429,36 @@ pub struct DesignReport {
     pub revision: i32,
     #[serde(default)]
     pub revision_note: String,
+    #[serde(default)]
+    pub gallery_slug: String,
+    #[serde(default)]
+    pub review_status: String,
+    #[serde(default)]
+    pub pr_url: String,
+    #[serde(default)]
+    pub pr_number: i32,
+    #[serde(default)]
+    pub gallery_meta_json: String,
     pub submitted_at: i64,
     #[serde(default)]
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryTemplateBundle {
+    pub slug: String,
+    pub note_number: String,
+    #[serde(default)]
+    pub gallery_repo: String,
+    #[serde(default)]
+    pub gallery_repo_url: String,
+    #[serde(default)]
+    pub meta: serde_json::Value,
+    pub meta_json: String,
+    pub report_md: String,
+    #[serde(default)]
+    pub pull_request_template_md: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

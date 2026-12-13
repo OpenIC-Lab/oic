@@ -2,6 +2,7 @@ mod cli;
 mod client;
 mod config;
 mod e2ee;
+mod gallery_pr;
 mod harness;
 mod mcp;
 mod models;
@@ -1330,52 +1331,284 @@ fn execute(cli: Cli) -> Result<(), OicError> {
         }
 
         Commands::Report { action } => match action {
+            ReportCommands::Init {
+                paper,
+                run,
+                slug,
+                out,
+                force,
+            } => {
+                let ws_opt = find_workspace_run().map(|(_, w)| w);
+                let resolved_run = run.or_else(|| ws_opt.as_ref().map(|w| w.run_id.clone()));
+                let resolved_paper = paper.or_else(|| ws_opt.as_ref().map(|w| w.paper_uid.clone()));
+
+                let (dir_path, tpl) = gallery_pr::init_template_directory(
+                    &api,
+                    resolved_paper.as_deref(),
+                    resolved_run.as_deref(),
+                    slug.as_deref(),
+                    out.as_deref(),
+                    force,
+                )?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "dir": dir_path,
+                        "slug": tpl.slug,
+                        "noteNumber": tpl.note_number,
+                        "galleryRepo": tpl.gallery_repo,
+                    }))?;
+                } else if cli.quiet {
+                    println!("{}", dir_path.display());
+                } else {
+                    eprintln!(
+                        "Initialized openic-gallery report bundle #{} -> {}",
+                        tpl.note_number,
+                        dir_path.display()
+                    );
+                    eprintln!("  1) Edit {}/meta.json (replace '{{{{...}}}}' title, deck, stageTag & 3 summaryNumbers)", dir_path.display());
+                    eprintln!("  2) Write {}/report.md (use '##' sections, NO '#' H1 title; place figures in assets/ and link as ![caption](./assets/fig-01.png))", dir_path.display());
+                    eprintln!("  3) Validate: oic report check --dir {}", dir_path.display());
+                    eprintln!("  4) Dual-track submit (pending preview + GitHub PR): oic report pr --dir {}", dir_path.display());
+                    println!("{}", dir_path.display());
+                }
+            }
+
             ReportCommands::Check {
+                dir,
                 md,
                 metrics,
                 waveform,
                 remote,
             } => {
-                let (report_md, metrics_raw, violations) =
-                    validate_report_inputs(&md, metrics.as_deref(), &waveform)?;
-                if !violations.is_empty() {
-                    if cli.format == OutputFormat::Json {
-                        emit_violations_stderr(&violations, OutputFormat::Json);
-                        return Err(OicError::Redaction(violations.len(), Vec::new()));
+                if let Some(bundle_dir) = dir {
+                    let (bundle, violations) = gallery_pr::validate_bundle_dir(&bundle_dir)?;
+                    if !violations.is_empty() {
+                        if cli.format == OutputFormat::Json {
+                            emit_violations_stderr(&violations, OutputFormat::Json);
+                            return Err(OicError::Redaction(violations.len(), Vec::new()));
+                        }
+                        return Err(OicError::Redaction(violations.len(), violations));
                     }
-                    return Err(OicError::Redaction(violations.len(), violations));
-                }
-
-                if remote {
-                    let names: Vec<String> = waveform
-                        .iter()
-                        .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
-                        .collect();
-                    api.remote_check_report(&report_md, &metrics_raw, &names)?;
+                    if remote {
+                        let names: Vec<String> = bundle
+                            .asset_abs_paths
+                            .iter()
+                            .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+                            .collect();
+                        api.remote_check_report(&bundle.report_md, &bundle.meta_raw, &names)?;
+                    }
+                    if cli.format == OutputFormat::Json {
+                        print_json(&serde_json::json!({
+                            "passed": true,
+                            "slug": bundle.slug,
+                            "paperUid": bundle.paper_uid,
+                            "figures": bundle.asset_abs_paths.len(),
+                            "violations": [],
+                        }))?;
+                    } else if !cli.quiet {
+                        eprintln!(
+                            "Gallery template & desensitization check passed for '{}' ({} figure(s), 0 violations).",
+                            bundle.slug,
+                            bundle.asset_abs_paths.len()
+                        );
+                    }
                 } else {
-                    api.emit_cli_event("oic_report_check_local", "/cli/report/check", None);
-                }
+                    let md_arg = md.ok_or_else(|| {
+                        OicError::General(
+                            "pass either `--dir <GALLERY_BUNDLE_DIR>` or `--md <REPORT_MD>`".to_string(),
+                        )
+                    })?;
+                    let (report_md, metrics_raw, violations) =
+                        validate_report_inputs(&md_arg, metrics.as_deref(), &waveform)?;
+                    if !violations.is_empty() {
+                        if cli.format == OutputFormat::Json {
+                            emit_violations_stderr(&violations, OutputFormat::Json);
+                            return Err(OicError::Redaction(violations.len(), Vec::new()));
+                        }
+                        return Err(OicError::Redaction(violations.len(), violations));
+                    }
 
-                if cli.format == OutputFormat::Json {
-                    print_json(&serde_json::json!({
-                        "passed": true,
-                        "violations": [],
-                    }))?;
-                } else if !cli.quiet {
-                    eprintln!("Desensitization pre-check passed (0 violations).");
+                    if remote {
+                        let names: Vec<String> = waveform
+                            .iter()
+                            .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+                            .collect();
+                        api.remote_check_report(&report_md, &metrics_raw, &names)?;
+                    } else {
+                        api.emit_cli_event("oic_report_check_local", "/cli/report/check", None);
+                    }
+
+                    if cli.format == OutputFormat::Json {
+                        print_json(&serde_json::json!({
+                            "passed": true,
+                            "violations": [],
+                        }))?;
+                    } else if !cli.quiet {
+                        eprintln!("Desensitization pre-check passed (0 violations).");
+                    }
                 }
             }
 
             ReportCommands::Submit {
                 run,
+                dir,
                 md,
                 metrics,
                 waveform,
                 note,
+                github_token,
+                gallery_repo,
+                no_pr,
             } => {
                 let run_id = resolve_run_id(run)?;
-                let (report_md, metrics_raw, mut violations) =
-                    validate_report_inputs(&md, metrics.as_deref(), &waveform)?;
+                if let Some(bundle_dir) = dir {
+                    let (bundle, mut violations) = gallery_pr::validate_bundle_dir(&bundle_dir)?;
+                    if let Some(ref rev_note) = note {
+                        violations.extend(redact::scan_text("report.note", rev_note));
+                    }
+                    if !violations.is_empty() {
+                        if cli.format == OutputFormat::Json {
+                            emit_violations_stderr(&violations, OutputFormat::Json);
+                            return Err(OicError::Redaction(violations.len(), Vec::new()));
+                        }
+                        return Err(OicError::Redaction(violations.len(), violations));
+                    }
+
+                    let wf_refs: Vec<&Path> =
+                        bundle.asset_abs_paths.iter().map(|p| p.as_path()).collect();
+                    let (mut report, updated) = api.submit_report_full(
+                        &run_id,
+                        &bundle.report_md,
+                        &bundle.synthesized_metrics_json,
+                        &wf_refs,
+                        note.as_deref(),
+                        Some(&bundle.slug),
+                        Some(&bundle.meta_raw),
+                        None,
+                        None,
+                    )?;
+
+                    if !cli.quiet {
+                        let action_verb = if updated { "Updated" } else { "Published" };
+                        eprintln!(
+                            "[Track 1/2] {} pending online preview {} (v{}, slug={}) — room peers synced to 5/5.",
+                            action_verb,
+                            report.id,
+                            report.revision.max(1),
+                            bundle.slug
+                        );
+                    }
+
+                    if !no_pr {
+                        if let Some(gh_tok) =
+                            gallery_pr::discover_github_token(github_token.as_deref())
+                        {
+                            let pr = gallery_pr::submit_github_pull_request(
+                                &bundle,
+                                &gh_tok,
+                                Some(&gallery_repo),
+                            )?;
+                            if let Ok(linked) = api.attach_report_pr(
+                                &report.id,
+                                &bundle.slug,
+                                &pr.pr_url,
+                                pr.pr_number,
+                            ) {
+                                report = linked;
+                            }
+                            if !cli.quiet {
+                                eprintln!(
+                                    "[Track 2/2] {} Pull Request #{} on {} -> {}",
+                                    if pr.updated_existing { "Updated" } else { "Opened" },
+                                    pr.pr_number,
+                                    pr.repo,
+                                    pr.pr_url
+                                );
+                            }
+                        } else if !cli.quiet {
+                            eprintln!(
+                                "[Track 2/2] GitHub credentials not detected locally; run `oic report pr --dir {} --github-token <PAT>` (or `gh auth login`) to open the Pull Request on {}.",
+                                bundle_dir.display(),
+                                gallery_repo
+                            );
+                        }
+                    }
+
+                    if cli.format == OutputFormat::Json {
+                        print_json(&report)?;
+                    } else if !report.pr_url.is_empty() {
+                        println!("{}\t{}", report.id, report.pr_url);
+                    } else {
+                        println!("{}", report.id);
+                    }
+                } else {
+                    let md_arg = md.ok_or_else(|| {
+                        OicError::General(
+                            "pass either `--dir <GALLERY_BUNDLE_DIR>` or `--md <REPORT_MD>`".to_string(),
+                        )
+                    })?;
+                    let (report_md, metrics_raw, mut violations) =
+                        validate_report_inputs(&md_arg, metrics.as_deref(), &waveform)?;
+                    if let Some(ref rev_note) = note {
+                        violations.extend(redact::scan_text("report.note", rev_note));
+                    }
+                    if !violations.is_empty() {
+                        if cli.format == OutputFormat::Json {
+                            emit_violations_stderr(&violations, OutputFormat::Json);
+                            return Err(OicError::Redaction(violations.len(), Vec::new()));
+                        }
+                        return Err(OicError::Redaction(violations.len(), violations));
+                    }
+
+                    for wf in &waveform {
+                        if !wf.is_file() {
+                            return Err(OicError::General(format!(
+                                "waveform image file does not exist: {}",
+                                wf.display()
+                            )));
+                        }
+                    }
+                    let wf_refs: Vec<&Path> = waveform.iter().map(|p| p.as_path()).collect();
+                    let (report, updated) =
+                        api.submit_report(&run_id, &report_md, &metrics_raw, &wf_refs, note.as_deref())?;
+
+                    if !cli.quiet {
+                        let rev = report.revision.max(1);
+                        if updated {
+                            eprintln!(
+                                "Updated pending preview report {} (v{}) for paper {} ({} waveform(s))",
+                                report.id,
+                                rev,
+                                report.paper_uid,
+                                report.waveform_urls.len()
+                            );
+                        } else {
+                            eprintln!(
+                                "Published pending preview report {} (v{}) for paper {} ({} waveform(s))",
+                                report.id,
+                                rev,
+                                report.paper_uid,
+                                report.waveform_urls.len()
+                            );
+                        }
+                    }
+                    if cli.format == OutputFormat::Json {
+                        print_json(&report)?;
+                    } else {
+                        println!("{}", report.id);
+                    }
+                }
+            }
+
+            ReportCommands::Pr {
+                dir,
+                run,
+                github_token,
+                repo,
+                note,
+                pr_only,
+            } => {
+                let (bundle, mut violations) = gallery_pr::validate_bundle_dir(&dir)?;
                 if let Some(ref rev_note) = note {
                     violations.extend(redact::scan_text("report.note", rev_note));
                 }
@@ -1387,42 +1620,69 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     return Err(OicError::Redaction(violations.len(), violations));
                 }
 
-                for wf in &waveform {
-                    if !wf.is_file() {
-                        return Err(OicError::General(format!(
-                            "waveform image file does not exist: {}",
-                            wf.display()
-                        )));
+                let gh_tok = gallery_pr::discover_github_token(github_token.as_deref())
+                    .ok_or_else(|| {
+                        OicError::Auth(
+                            "GitHub token required to submit PR to openic-gallery (pass `--github-token <PAT>`, export `GITHUB_TOKEN`, or run `gh auth login`)".to_string(),
+                        )
+                    })?;
+
+                let mut live_report_opt = None;
+                if !pr_only {
+                    if let Ok(run_id) = resolve_run_id(run) {
+                        let wf_refs: Vec<&Path> =
+                            bundle.asset_abs_paths.iter().map(|p| p.as_path()).collect();
+                        if let Ok((rep, updated)) = api.submit_report_full(
+                            &run_id,
+                            &bundle.report_md,
+                            &bundle.synthesized_metrics_json,
+                            &wf_refs,
+                            note.as_deref(),
+                            Some(&bundle.slug),
+                            Some(&bundle.meta_raw),
+                            None,
+                            None,
+                        ) {
+                            if !cli.quiet {
+                                eprintln!(
+                                    "[Track 1/2] {} pending online preview {} (v{}, slug={}) — room peers synced to 5/5.",
+                                    if updated { "Updated" } else { "Published" },
+                                    rep.id,
+                                    rep.revision.max(1),
+                                    bundle.slug
+                                );
+                            }
+                            live_report_opt = Some(rep);
+                        }
                     }
                 }
-                let wf_refs: Vec<&Path> = waveform.iter().map(|p| p.as_path()).collect();
-                let (report, updated) =
-                    api.submit_report(&run_id, &report_md, &metrics_raw, &wf_refs, note.as_deref())?;
+
+                let pr = gallery_pr::submit_github_pull_request(&bundle, &gh_tok, Some(&repo))?;
+                if let Some(ref rep) = live_report_opt {
+                    if let Ok(linked) =
+                        api.attach_report_pr(&rep.id, &bundle.slug, &pr.pr_url, pr.pr_number)
+                    {
+                        live_report_opt = Some(linked);
+                    }
+                }
 
                 if !cli.quiet {
-                    let rev = report.revision.max(1);
-                    if updated {
-                        eprintln!(
-                            "Updated desensitized report {} (v{}) for paper {} ({} waveform(s))",
-                            report.id,
-                            rev,
-                            report.paper_uid,
-                            report.waveform_urls.len()
-                        );
-                    } else {
-                        eprintln!(
-                            "Published desensitized report {} (v{}) for paper {} ({} waveform(s))",
-                            report.id,
-                            rev,
-                            report.paper_uid,
-                            report.waveform_urls.len()
-                        );
-                    }
+                    eprintln!(
+                        "[Track 2/2] {} Pull Request #{} on {} -> {}",
+                        if pr.updated_existing { "Updated" } else { "Opened" },
+                        pr.pr_number,
+                        pr.repo,
+                        pr.pr_url
+                    );
                 }
+
                 if cli.format == OutputFormat::Json {
-                    print_json(&report)?;
+                    print_json(&serde_json::json!({
+                        "pullRequest": pr,
+                        "report": live_report_opt,
+                    }))?;
                 } else {
-                    println!("{}", report.id);
+                    println!("{}", pr.pr_url);
                 }
             }
 

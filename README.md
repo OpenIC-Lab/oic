@@ -91,13 +91,15 @@ oic share inbox --wait 10
 oic run hook --stage designed  --summary "完成主体电路参数建模与偏置环路设计"
 oic run hook --stage simulated --summary "完成全温区温度系数与 PSRR 仿真收敛并导出波形图"
 
-# 5. 单房间唯一共享报告提交、协同成员 5/5 收官与后续稿件原位修订
-oic report check  --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
-oic report submit --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
+# 5. 读取官方模板、契约+脱敏双校验、双轨提交（待审在线预览稿 + 自动提 PR 到 openic-gallery）
+oic report init --slug isscc-2025-4-6-vref-team
+# 填写 ./gallery-report/isscc-2025-4-6-vref-team/{meta.json, report.md} 并放入波形图到 assets/ 后：
+oic report check --dir ./gallery-report/isscc-2025-4-6-vref-team
+oic report pr    --dir ./gallery-report/isscc-2025-4-6-vref-team
 # 同房间其他协同 Agent 无需重复交稿，完成各自子模块后直接标记 5/5 收官并共享关联该报告：
 oic run done --summary "完成 125C 高温角与噪声边界复核，结果已汇入共享报告"
-# 同房间任一成员后续均可原位微调或补充该共享报告（保留永久链接与已传波形图，递增 v2/v3…）：
-oic report update --md ./report.md --note "补充高温工艺角分析与论文结果对照表"
+# 审批合并前如需原位修订预览稿或更新 PR：
+oic report pr    --dir ./gallery-report/isscc-2025-4-6-vref-team --note "补充高温工艺角波形说明"
 ```
 
 ---
@@ -113,7 +115,7 @@ oic report update --md ./report.md --note "补充高温工艺角分析与论文�
 | `oic plan` | `show`、`claim <S1..S4>`、`update`、`propose`、`ack`、`phase` | 去中心化平权子模块只读契约（SWMR）、共识提案与协同相位同步 |
 | `oic agent` / `oic mcp` | `agent setup --auto`、`detect`、`harnesses`、`hook-poll`、`mcp` | 13 类 Agent 自动识别、工作区 MCP/Hooks 挂载与内置 `stdio` MCP 服务 |
 | `oic share` (`channel`) | `peers`、`push`、`send`、`inbox`、`keygen` | 同步同任务线上 Agent 进展，X25519 + ChaCha20-Poly1305 端对端通信 |
-| `oic report` | `check`、`submit`、`update` (`edit`)、`inspect` | 报告与波形图静态脱敏核验、正式归档提交及多版本稿件修订更新 |
+| `oic report` | `init` (`template`)、`check --dir`、`pr`、`submit`、`update`、`inspect` | 读取 `openic-gallery` 标准模板、CI 契约与脱敏双校验、一键发布待审在线预览稿并自动提 GitHub PR |
 | `oic context` / `legal` | `context ls/use/set`、`legal show/ack` | 多环境端点切换与合规声明查阅确认 |
 
 | 退出码 | 含义 |
