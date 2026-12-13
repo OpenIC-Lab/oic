@@ -397,6 +397,30 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 att.macro_stage, att.id, att.merged_count, att.total_processes
             ))
         }
+        "oic_run_done" => {
+            let run_id = default_run.ok_or_else(|| "No active workspace run".to_string())?;
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Completed assigned module verification and synced results");
+            check_clean(summary)?;
+            let att = api
+                .complete_run(&run_id, summary, None)
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "Completed run {} ({}/{} merged, status={}, sharedReport={})",
+                att.id,
+                att.merged_count,
+                att.total_processes,
+                att.status,
+                if att.report_id.is_empty() {
+                    "pending"
+                } else {
+                    att.report_id.as_str()
+                }
+            ))
+        }
         "oic_report_update" => {
             let target_id = args
                 .get("reportId")
@@ -546,13 +570,23 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "oic_run_hook",
-            "description": "Report a 5-stage milestone hook (planned, designed, simulated, blocked).",
+            "description": "Report a 5-stage milestone hook (planned, designed, simulated, done, blocked).",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage", "summary"],
                 "properties": {
-                    "stage": { "type": "string", "enum": ["planned", "designed", "simulated", "blocked"] },
+                    "stage": { "type": "string", "enum": ["planned", "designed", "simulated", "done", "blocked"] },
                     "summary": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "oic_run_done",
+            "description": "Mark this Agent's assigned task/module complete (5/5) without uploading a duplicate report; automatically binds to the room's single shared report.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string", "description": "Concise redacted completion summary" }
                 }
             }
         },

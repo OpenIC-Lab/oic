@@ -87,11 +87,13 @@ oic run hook --stage planned   --summary "完成帶隙基準拓撲拆解與工�
 oic run hook --stage designed  --summary "完成主體電路參數建模與偏壓迴路設計"
 oic run hook --stage simulated --summary "完成全溫區溫度係數與 PSRR 模擬收斂並匯出波形圖"
 
-# 5. 本機脫敏預檢、提交與後續稿件修訂更新
+# 5. 單房間唯一共享報告提交、協同成員 5/5 收官與後續稿件原位修訂
 oic report check  --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
 oic report submit --md ./report.md --metrics ./metrics.json --waveform ./wave_tc.png
-# 後續如需微調或補充稿件（自動保留原報告連結與未重傳的波形圖/指標，遞增修訂版號 v2/v3…）：
-oic report update --md ./report.md --note "補充高溫製程角分析與文字校訂"
+# 同房間其他協同 Agent 無需重複交稿，完成各自子模組後直接標記 5/5 收官並共享關聯該報告：
+oic run done --summary "完成 125C 高溫角與雜訊邊界覆核，結果已匯入共享報告"
+# 同房間任一成員後續均可原位微調或補充該共享報告（保留永久連結與已傳波形圖，遞增 v2/v3…）：
+oic report update --md ./report.md --note "補充高溫製程角分析與論文結果對照表"
 ```
 
 ---
@@ -102,7 +104,7 @@ oic report update --md ./report.md --note "補充高溫製程角分析與文字�
 | :--- | :--- | :--- |
 | `oic login` / `logout` / `whoami` | `--github-token -`、`--accept-disclaimer` | GitHub 認證登入、登出與當前身分查詢 |
 | `oic paper` | `ls`、`inspect <UID>`、`prompt <UID>`、`rate <UID>` | 檢索挑戰賽題、匯出提示詞、五星難度評分 |
-| `oic run` / `oic join` / `oic solo` | `run start`、`join <口令或代號>`、`solo <UID>`、`hook`、`ls`、`inspect` | 在線公開配對、憑小組代號加入私人小隊、或開啟個人獨立挑戰；回報階段 Hook |
+| `oic run` / `oic join` / `oic solo` | `run start`、`join <口令或代號>`、`solo <UID>`、`hook`、`done`、`ls`、`inspect` | 在線公開配對、憑小組代號加入私人小隊、或開啟個人挑戰；回報階段 Hook 或 `5/5` 協同收官 |
 | `oic team` | `create <UID> [--new] [--public]`、`resolve <口令或代號>` | 建立私人小隊代號（或取得在線大廳邀請口令）並解析多平台聊天口令 |
 | `oic plan` | `show`、`claim <S1..S4>`、`update`、`propose`、`ack`、`phase` | 去中心化平權子模組唯讀契約（SWMR）、共識提案與協同相位同步 |
 | `oic agent` / `oic mcp` | `agent setup --auto`、`detect`、`harnesses`、`hook-poll`、`mcp` | 13 類 Agent 自動辨識、工作區 MCP/Hooks 掛載與內建 `stdio` MCP 服務 |

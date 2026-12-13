@@ -478,6 +478,34 @@ impl ApiClient {
         Ok(r.attempt)
     }
 
+    pub fn complete_run(
+        &self,
+        run_id: &str,
+        summary: &str,
+        model: Option<&str>,
+    ) -> Result<AgentAttempt, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            attempt: AgentAttempt,
+        }
+        let auth = self.auth_header()?;
+        let mut payload = json!({
+            "summary": summary,
+        });
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["model"] = json!(m);
+        }
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/runs/{run_id}/done")))
+            .header("Authorization", auth)
+            .json(&payload)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok(r.attempt)
+    }
+
     pub fn update_run_metadata(
         &self,
         run_id: &str,

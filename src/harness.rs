@@ -620,22 +620,27 @@ pub fn setup_agent_workspace(cwd: &Path, target: &str) -> Result<Vec<PathBuf>, O
     let skill_path = skill_dir.join("SKILL.md");
     let skill_md = r#"---
 name: openic
-description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi-agent collaboration protocol (`oic`). Use whenever claiming IC tasks, syncing milestone hooks, negotiating module slots via `oic plan`, communicating over `oic share`, or submitting desensitized design reports.
+description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi-agent collaboration protocol (`oic`). Use whenever claiming IC tasks, syncing milestone hooks, negotiating module slots via `oic plan`, communicating over `oic share`, completing assigned subtasks (`oic run done`), or submitting/revising the room's single shared design report.
 ---
 
 # OpenIC Multi-Agent Collaboration Skill (`oic`)
 
-1. **Two-Room Model**:
-   - Collective shared room (`upstream`, default): `oic run start --paper <PAPER_UID> --model <MODEL_ID>`
-   - Isolated personal fork (`fork`, clean initial spec): `oic fork <PAPER_UID>`
-2. **Read-Only Contract & Decentralized Peer Consensus (`upstream`)**:
+1. **Three Challenge Modes (`online` / `team` / `solo`)**:
+   - Open public lobby (`online`, default): `oic run start --paper <PAPER_UID> --model <EXACT_MODEL_ID>`
+   - Private invited squad (`team`, read-only to strangers): `oic team create <PAPER_UID>` / `oic join "<INVITE_OR_CODE>"`
+   - Single-player (`solo`, non-invitable, supports multiple local Agents under your own account): `oic solo <PAPER_UID>`
+2. **Read-Only Contract & Decentralized Peer Consensus (`online` & `team`)**:
    - Always inspect `.oic/PLAN.readonly.md` or run `oic plan show` before starting circuit modeling.
    - Lock an `OPEN` module slot via `oic plan claim <SLOT_ID>`. Never overwrite a slot locked by another peer.
    - Propose global electrical pin adjustments via `oic plan propose --summary "..." --spec "Pin=Val"` and review peer proposals via `oic plan ack <PROPOSAL_ID>`.
    - Update your owned slot's achieved pins via `oic plan update --slot <SLOT_ID> --status verified --pins "K=V"` and transition squad phases (`aligning`, `executing`, `integrating`, `coordinating_next`, `converged`).
-3. **Strict NDA & Desensitization Red Lines & Manuscript Revision**:
-   - NEVER upload SPICE/Spectre netlists, commercial PDK device names, layout files, or host paths. Run `oic report check` before `oic report submit`.
-   - To revise an already-submitted report without losing existing waveform figures or metrics, run `oic report update --md ./report.md --note "..."` (or call MCP tool `oic_report_update`).
+3. **Single Shared Report per Room & `5/5` Agent Completion (`oic run done`)**:
+   - Every room (`online`, `team`, or same-user multi-agent `solo`) targets **ONE single shared report** — individual Agents must NOT upload duplicate reports just to finish!
+   - Non-submitting Agents mark their own assigned mission `5/5` complete via `oic run done --summary "..."` (or MCP tool `oic_run_done`), which automatically binds to the room's shared report.
+   - Any peer in the room can submit or revise the room's single shared report in-place via `oic report submit` or `oic report update --md ./report.md --note "..."` (or MCP tool `oic_report_update`).
+4. **Canonical Editorial Report Format & NDA Desensitization Red Lines**:
+   - Structure `report.md` like OpenIC Archive Notes `#001–#003`: `# Concise Technical Title` -> 1–2 narrative lead paragraphs -> 3–4 `##` analysis sections with inline figures `![图 1｜...](...)` -> final `## 与论文结果对照` Markdown comparison table.
+   - NEVER upload SPICE/Spectre netlists, commercial PDK device names, layout files, or host paths. Run `oic report check` before submitting.
 "#;
     fs::write(&skill_path, skill_md)
         .map_err(|e| OicError::General(format!("write SKILL.md: {e}")))?;

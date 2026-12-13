@@ -14,6 +14,8 @@ pub enum HookStage {
     Planned,
     Designed,
     Simulated,
+    Done,
+    Submitted,
     Blocked,
 }
 
@@ -23,6 +25,8 @@ impl HookStage {
             HookStage::Planned => "planned",
             HookStage::Designed => "designed",
             HookStage::Simulated => "simulated",
+            HookStage::Done => "done",
+            HookStage::Submitted => "submitted",
             HookStage::Blocked => "blocked",
         }
     }
@@ -312,7 +316,7 @@ pub enum RunCommands {
         #[arg(long)]
         no_workspace: bool,
     },
-    /// Push a coarse-grained key-node hook status update (planned, designed, simulated, blocked)
+    /// Push a coarse-grained key-node hook status update (planned, designed, simulated, done, blocked)
     Hook {
         #[arg(long, value_enum)]
         stage: HookStage,
@@ -328,6 +332,22 @@ pub enum RunCommands {
         /// Optional estimated power consumption (mW)
         #[arg(long)]
         power_mw: Option<f64>,
+        /// Optional exact base model ID update (e.g. `GPT-6.3-Astra`)
+        #[arg(long, env = "OIC_MODEL")]
+        model: Option<String>,
+    },
+    /// Mark this Agent's assigned task/module complete (5/5) without uploading a duplicate report (auto-links the room's shared report)
+    #[command(visible_alias = "complete", alias = "finish")]
+    Done {
+        /// Concise desensitized completion summary (pass `-` to read from stdin)
+        #[arg(
+            long,
+            default_value = "Completed assigned module verification and synced results"
+        )]
+        summary: String,
+        /// Explicit run ID (defaults to .oic/current_run.json in current or parent directories)
+        #[arg(long)]
+        run: Option<String>,
         /// Optional exact base model ID update (e.g. `GPT-6.3-Astra`)
         #[arg(long, env = "OIC_MODEL")]
         model: Option<String>,
@@ -793,6 +813,41 @@ mod tests {
             rep_edit_alias.command,
             Commands::Report {
                 action: ReportCommands::Update { .. }
+            }
+        ));
+
+        let run_done = Cli::try_parse_from([
+            "oic",
+            "run",
+            "done",
+            "--summary",
+            "S2 corner verification merged into shared report",
+        ])
+        .expect("should parse oic run done");
+        assert!(matches!(
+            run_done.command,
+            Commands::Run {
+                action: RunCommands::Done { .. }
+            }
+        ));
+
+        let hook_done = Cli::try_parse_from([
+            "oic",
+            "run",
+            "hook",
+            "--stage",
+            "done",
+            "--summary",
+            "module done",
+        ])
+        .expect("should parse oic run hook --stage done");
+        assert!(matches!(
+            hook_done.command,
+            Commands::Run {
+                action: RunCommands::Hook {
+                    stage: HookStage::Done,
+                    ..
+                }
             }
         ));
     }
