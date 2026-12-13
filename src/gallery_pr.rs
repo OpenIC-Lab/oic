@@ -844,7 +844,7 @@ pub fn prebind_raw_bundle_dir_author(
     Some(clean_login)
 }
 
-/// Applies the server's join-mode attribution (`solo` vs `online`/`team` lead author + `coContributors` table)
+/// Applies the server's join-mode attribution (`solo` or invited `team` with `coContributors`)
 /// to the validated bundle right before committing to `OpenIC-Lab/openic-gallery`.
 pub fn apply_server_mode_attribution(
     bundle: &mut ValidatedGalleryBundle,

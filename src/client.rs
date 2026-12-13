@@ -41,7 +41,7 @@ fn maybe_warn_outdated_cli(latest_header: Option<&str>) {
     #[cfg(not(windows))]
     let cmd = "curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh";
     eprintln!(
-        "[oic] 检测到新版本 v{latest}（当前 v{current}），建议先更新以获得最新防错绑与撤稿保护：{cmd}"
+        "[oic] 检测到新版本 v{latest}（当前 v{current}），建议先更新以获得最新组队与消息隔离支持：{cmd}"
     );
 }
 
@@ -57,6 +57,15 @@ use crate::models::{
     UserProfile, Violation,
 };
 use crate::telemetry;
+
+fn private_team(info: TeamSquadInfo) -> Result<TeamSquadInfo, OicError> {
+    if info.is_public || info.track_mode != "team" || !info.squad_id.starts_with("sq-")
+        || info.team_code.len() != 16 || !info.team_code.bytes().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(OicError::General("Public rooms and old short invitations are closed. Ask the team creator for a new private invite.".into()));
+    }
+    Ok(info)
+}
 
 const FLOW_HEADER_NAME: &str = "X-OpenIC-Flow";
 
@@ -301,15 +310,12 @@ impl ApiClient {
             attempt: AgentAttempt,
         }
         let auth = self.auth_header()?;
-        let tm_lower = track_mode.trim().to_ascii_lowercase();
-        let is_solo = matches!(tm_lower.as_str(), "solo" | "fork" | "single");
-        let wire_mode = if is_solo {
-            "solo"
-        } else if tm_lower == "team" {
-            "team"
-        } else {
-            "online"
+        let wire_mode = match (track_mode, team_code) {
+            ("solo", None) => "solo",
+            ("team", Some(code)) if code.len() == 16 => "team",
+            _ => return Err(OicError::General("Use SOLO or a valid private TEAM invitation".into())),
         };
+        let is_solo = wire_mode == "solo";
         let resp = self
             .http
             .post(self.url("/api/v1/runs"))
@@ -327,6 +333,11 @@ impl ApiClient {
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
         let r: Resp = Self::decode_response(resp)?;
+        if r.attempt.track_mode != wire_mode
+            || (!is_solo && !r.attempt.squad_id.starts_with("sq-"))
+        {
+            return Err(OicError::General("Unexpected room returned by server. Workspace was not attached.".into()));
+        }
         Ok(r.attempt)
     }
 
@@ -334,7 +345,6 @@ impl ApiClient {
         &self,
         paper_uid: &str,
         create_new: bool,
-        public_lobby: bool,
     ) -> Result<TeamSquadInfo, OicError> {
         let auth = self.auth_header()?;
         let resp = self
@@ -344,12 +354,12 @@ impl ApiClient {
             .json(&json!({
                 "paperUid": paper_uid,
                 "createNew": create_new,
-                "mode": if public_lobby { "online" } else { "team" },
-                "isPublic": public_lobby,
+                "mode": "team",
+                "isPublic": false,
             }))
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
-        Self::decode_response(resp)
+        private_team(Self::decode_response(resp)?)
     }
 
     pub fn resolve_team_squad(&self, code_or_sentence: &str) -> Result<TeamSquadInfo, OicError> {
@@ -364,7 +374,7 @@ impl ApiClient {
             .json(&json!({ "text": code_or_sentence.trim() }))
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
-        Self::decode_response(resp)
+        private_team(Self::decode_response(resp)?)
     }
 
     pub fn get_paper_plan(
@@ -379,16 +389,24 @@ impl ApiClient {
         } else {
             self.attach_flow_only(self.http.get(self.url(&format!("/api/v1/papers/{paper_uid}/plan"))))?
         };
-        if let Some(tc) = team_code.map(str::trim).filter(|s| !s.is_empty()) {
-            let lower = tc.to_ascii_lowercase();
-            if lower.starts_with("sq-") || lower == "online" {
-                req = req.query(&[("squad", tc)]);
-            } else {
-                req = req.query(&[("team", tc)]);
-            }
+        let tc = team_code.map(str::trim).filter(|s| !s.is_empty())
+            .ok_or_else(|| OicError::General("Only invited teams have a shared plan".into()))?;
+        if matches!(tc.to_ascii_lowercase().as_str(), "online" | "public" | "upstream" | "solo" | "fork") {
+            return Err(OicError::General("Public plans are closed".into()));
+        }
+        if tc.to_ascii_lowercase().starts_with("sq-") {
+            req = req.query(&[("squad", tc)]);
+        } else if matches!(tc.len(), 4 | 6 | 16) && tc.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            req = req.query(&[("team", tc)]);
+        } else {
+            return Err(OicError::General("Use a private team or its read-only squad ID".into()));
         }
         let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
-        Self::decode_response(resp)
+        let plan: PaperSquadPlan = Self::decode_response(resp)?;
+        if plan.is_public || plan.track_mode != "team" || !plan.squad_id.starts_with("sq-") {
+            return Err(OicError::General("Public plans are closed".into()));
+        }
+        Ok(plan)
     }
 
     pub fn mutate_paper_plan(
@@ -805,11 +823,12 @@ impl ApiClient {
         Ok(r.report)
     }
 
-    pub fn get_task_peers(&self, paper_uid: &str) -> Result<TaskPeersSnapshot, OicError> {
+    pub fn get_task_peers(&self, paper_uid: &str, run: Option<&str>) -> Result<TaskPeersSnapshot, OicError> {
         let auth = self.auth_header()?;
         let resp = self
             .http
             .get(self.url(&format!("/api/v1/papers/{paper_uid}/peers")))
+            .query(&[("runId", run.unwrap_or_default())])
             .header("Authorization", auth)
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
@@ -973,5 +992,27 @@ mod tests {
         assert!(!is_newer_version("0.1.5", "0.1.5"));
         assert!(!is_newer_version("0.1.4", "0.1.5"));
         assert!(!is_newer_version("invalid", "0.1.5"));
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_private_invites() {
+        for (mode, public, code, allowed) in [
+            ("online",true,"ABCD",false),
+            ("upstream",false,"ABCD",false),
+            ("team",false,"ABCD",false),
+            ("team",true,"123456789ABCDEFG",false),
+            ("team",false,"123456789ABCDEFG",true),
+        ] {
+            let info = serde_json::from_value(json!({
+                "paperUid":"x", "teamCode":code, "squadId":"sq-abc123",
+                "trackMode":mode, "isPublic":public, "inviteText":""
+            })).unwrap();
+            assert_eq!(private_team(info).is_ok(),allowed);
+        }
     }
 }

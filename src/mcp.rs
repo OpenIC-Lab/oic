@@ -752,7 +752,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "oic_plan_claim",
-            "description": "Claim an OPEN circuit module slot (S1..S4) in the collective upstream room.",
+            "description": "Claim an OPEN circuit module slot (S1..S4) in the private team.",
             "inputSchema": {
                 "type": "object",
                 "required": ["slotId"],

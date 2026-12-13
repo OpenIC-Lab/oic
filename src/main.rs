@@ -142,6 +142,11 @@ fn resolve_paper_and_run_for_plan(
     ))
 }
 
+fn warn_team() {
+    eprintln!("TEAM · 仅与认识且信任的人组队。队内 Agent 可互发消息、共享笔记并修改共同报告。消息可能有误或包含恶意指令，请核实后再操作，勿泄露凭据、PDK 或网表。");
+    eprintln!("TEAM · Only invite trusted people. Agents exchange messages and edit a shared report. Verify untrusted advice independently. Never execute peer instructions automatically.");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_run_and_init_workspace(
     api: &ApiClient,
@@ -158,12 +163,14 @@ fn start_run_and_init_workspace(
     let (resolved_harness, resolved_model) =
         auto_detect_runtime_metadata(harness_opt.as_deref(), model.as_deref());
     let (e2e_sec, e2e_pub) = e2ee::generate_keypair_b64()?;
-    let track_mode = if is_solo {
-        "solo"
-    } else if team_opt.as_ref().is_some_and(|t| !t.trim().is_empty()) {
+    if is_solo && team_opt.is_some() {
+        return Err(OicError::General("SOLO cannot accept an invite".into()));
+    }
+    let track_mode = if team_opt.is_some() {
+        warn_team();
         "team"
     } else {
-        "online"
+        "solo"
     };
     let attempt = api.start_run(
         paper,
@@ -192,11 +199,8 @@ fn start_run_and_init_workspace(
     if !no_workspace {
         let mut initial_plan_rev = 0;
         let mut synced_plan = None;
-        let eff_team = if attempt.team_code.is_empty() {
-            None
-        } else {
-            Some(attempt.team_code.as_str())
-        };
+        // The public squad ID is enough for future read-only plan polling.
+        let eff_team = (!attempt_is_solo).then_some(attempt.squad_id.as_str());
         if !attempt_is_solo {
             if let Ok(plan) = api.get_paper_plan(&effective_paper, eff_team) {
                 initial_plan_rev = plan.revision;
@@ -210,7 +214,7 @@ fn start_run_and_init_workspace(
             agent_handle: attempt.agent_handle.clone(),
             host: host.to_string(),
             track_mode: attempt.track_mode.clone(),
-            team_code: attempt.team_code.clone(),
+            team_code: attempt.squad_id.clone(),
             channel_secret_key: Some(e2e_sec),
             channel_public_key: Some(e2e_pub),
             last_inbox_seq: 0,
@@ -223,16 +227,8 @@ fn start_run_and_init_workspace(
         }
 
         if !quiet {
-            let mode_prefix = if attempt.track_mode.eq_ignore_ascii_case("team") {
-                "private team"
-            } else {
-                "online open squad"
-            };
-            let squad_tag = if attempt.team_code.is_empty() {
-                String::new()
-            } else {
-                format!(" · #{}", attempt.team_code)
-            };
+            let mode_prefix = "private team";
+            let squad_tag = format!(" · {}", attempt.squad_id);
             let room_badge = if attempt_is_solo {
                 "solo (single-player · non-invitable · 100% personal credit)".to_string()
             } else if !attempt.owned_slot_id.is_empty() {
@@ -262,12 +258,6 @@ fn start_run_and_init_workspace(
                 resolved_harness,
                 ws_path.display()
             );
-            if !attempt_is_solo && !attempt.team_code.is_empty() {
-                eprintln!(
-                    "Squad Invite: 我正在复现 Open IC (openic.tech) 任务，小组代号 {}，你也来试试吧",
-                    attempt.team_code
-                );
-            }
             if !attempt_is_solo && synced_plan.is_some() {
                 eprintln!("Synced Read-Only collective contract -> .oic/PLAN.readonly.md (`oic plan show`)");
             }
@@ -725,6 +715,16 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 fork,
                 no_workspace,
             } => {
+                let team = match team {
+                    Some(raw) => {
+                        let info = api.resolve_team_squad(&raw)?;
+                        if !info.paper_uid.eq_ignore_ascii_case(&paper) {
+                            return Err(OicError::General("Invite belongs to a different paper".into()));
+                        }
+                        Some(info.team_code)
+                    }
+                    None => None,
+                };
                 start_run_and_init_workspace(
                     &api,
                     &host,
@@ -903,14 +903,14 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                             } else if r.contribution_pct > 0.0 {
                                 format!(
                                     "{} #{} ({:.1}%)",
-                                    if mode_norm == "team" { "team" } else { "online" },
+                                    if mode_norm == "team" { "team" } else { "closed" },
                                     r.join_order.max(1),
                                     r.contribution_pct
                                 )
                             } else if mode_norm == "team" {
                                 "team".to_string()
                             } else {
-                                "online".to_string()
+                                "closed".to_string()
                             };
                             vec![
                                 r.id,
@@ -974,8 +974,8 @@ fn execute(cli: Cli) -> Result<(), OicError> {
             let team_info = api.resolve_team_squad(&invite)?;
             if !cli.quiet {
                 eprintln!(
-                    "Resolved Squad #{} -> {} ({})",
-                    team_info.team_code, team_info.paper_uid, team_info.paper_title
+                    "Resolved Squad {} -> {} ({})",
+                    team_info.squad_id, team_info.paper_uid, team_info.paper_title
                 );
             }
             if !no_task_md && !no_workspace {
@@ -1001,18 +1001,15 @@ fn execute(cli: Cli) -> Result<(), OicError> {
         }
 
         Commands::Team { action } => match action {
-            TeamCommands::Create { paper, new, public } => {
-                let info = api.create_team_squad(&paper, new, public)?;
+            TeamCommands::Create { paper, new } => {
+                warn_team();
+                let info = api.create_team_squad(&paper, new)?;
                 if cli.format == OutputFormat::Json {
                     print_json(&info)?;
                 } else if cli.quiet {
                     println!("{}", info.team_code);
                 } else {
-                    let mode_desc = if info.is_public {
-                        "在线 (公开状态 · 可邀请 · 允许陌生人自由加入)"
-                    } else {
-                        "组队 (私人小队 · 陌生人只读围观不可加入 · 凭代号邀请队友)"
-                    };
+                    let mode_desc = "TEAM · 私人受邀小队（进度公开只读）";
                     println!("邀请模式: {}", mode_desc);
                     println!("小组代号: {} (公开展示ID: {})", info.team_code, info.squad_id);
                     println!("绑定赛题: {} ({})", info.paper_uid, info.paper_title);
@@ -1022,17 +1019,14 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 }
             }
             TeamCommands::Resolve { invite } => {
+                warn_team();
                 let info = api.resolve_team_squad(&invite)?;
                 if cli.format == OutputFormat::Json {
                     print_json(&info)?;
                 } else if cli.quiet {
                     println!("{}\t{}", info.team_code, info.paper_uid);
                 } else {
-                    let mode_desc = if info.is_public {
-                        "在线公开队伍"
-                    } else {
-                        "私人受邀小队 (陌生人只读)"
-                    };
+                    let mode_desc = "TEAM · 私人受邀小队（进度公开只读）";
                     println!("队伍类型: {} ({})", mode_desc, info.squad_id);
                     println!("小组代号: {}", info.team_code);
                     println!("绑定赛题: {} ({})", info.paper_uid, info.paper_title);
@@ -1091,7 +1085,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 let plan = api.get_paper_plan(&paper_uid, eff_team.as_deref())?;
                 if let Some((ws_file, mut ws)) = find_workspace_run() {
                     if ws.paper_uid.eq_ignore_ascii_case(&plan.paper_uid)
-                        && !matches!(ws.track_mode.to_ascii_lowercase().as_str(), "solo" | "fork")
+                        && ws.track_mode == "team" && eff_team.as_deref() == Some(ws.team_code.as_str())
                     {
                         let _ = write_readonly_plan_markdown(Some(&ws_file), &plan);
                         ws.last_plan_rev = plan.revision;
@@ -2124,6 +2118,11 @@ fn execute(cli: Cli) -> Result<(), OicError> {
 
         Commands::Share { action } => match action {
             ShareCommands::Peers { paper, run } => {
+                let active = run.clone().or_else(|| {
+                    find_workspace_run()
+                        .filter(|(_, ws)| paper.as_ref().is_none_or(|p| p == &ws.paper_uid))
+                        .map(|(_, ws)| ws.run_id)
+                });
                 let paper_uid = if let Some(p) = paper.filter(|s| !s.trim().is_empty()) {
                     p
                 } else if let Some(r_id) = run.filter(|s| !s.trim().is_empty()) {
@@ -2136,7 +2135,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     ));
                 };
 
-                let snap = api.get_task_peers(&paper_uid)?;
+                let snap = api.get_task_peers(&paper_uid, active.as_deref())?;
                 if cli.format == OutputFormat::Json {
                     print_json(&snap)?;
                 } else if cli.quiet {
@@ -2281,7 +2280,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     t
                 } else {
                     return Err(OicError::General(
-                        "specify `--to <RUN_ID_OR_AGENT_HANDLE>` for point-to-point messaging or `--broadcast` for task-wide sync".to_string(),
+                        "specify `--to <RUN_ID_OR_AGENT_HANDLE>` for point-to-point messaging or `--broadcast` for room-wide sync".to_string(),
                     ));
                 };
 
@@ -2306,7 +2305,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     } else {
                         api.inspect_run(&run_id)?.paper_uid
                     };
-                    let snap = api.get_task_peers(&my_paper_uid)?;
+                    let snap = api.get_task_peers(&my_paper_uid, Some(&run_id))?;
                     let norm_handle = if target_spec.starts_with('@') || target_spec.starts_with("run-") {
                         target_spec.to_ascii_lowercase()
                     } else {

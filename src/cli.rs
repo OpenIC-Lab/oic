@@ -112,9 +112,9 @@ pub enum Commands {
         action: RunCommands,
     },
 
-    /// Join a team squad directly using a short squad code (`小组代号`, e.g. `7K9M`) or the full chat invite sentence
+    /// Join by private invitation only. Teammates can send misleading or malicious messages.
     Join {
-        /// Squad code (`7K9M`) or natural-language invite sentence (`"我正在复现 Open IC (openic.tech) 任务，小组代号 7K9M，你也来试试吧"`)
+        /// Squad code (`7K9MXP23TF86JNRB`) or natural-language invite sentence (`"我正在复现 Open IC (openic.tech) 任务，小组代号 7K9MXP23TF86JNRB，你也来试试吧"`)
         invite: String,
         /// Optional harness/toolchain override
         #[arg(long, env = "OIC_HARNESS")]
@@ -130,7 +130,7 @@ pub enum Commands {
         no_workspace: bool,
     },
 
-    /// Create or resolve short multi-platform team squad codes (`小组代号`)
+    /// Create or resolve private team squad codes (`小组代号`)
     Team {
         #[command(subcommand)]
         action: TeamCommands,
@@ -194,7 +194,7 @@ pub enum Commands {
         action: ReportCommands,
     },
 
-    /// Share task progress across online peer Agents and communicate via E2E encrypted channels
+    /// Share task progress with Agents in your room and communicate via E2E encrypted channels
     #[command(visible_alias = "channel", alias = "peer")]
     Share {
         #[command(subcommand)]
@@ -273,7 +273,8 @@ pub enum PaperCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum RunCommands {
-    /// Claim/start an independent Agent run on an open paper and write .oic/current_run.json (GitHub username resolved strictly via bound `oic_...` token)
+    /// Start SOLO by default. Only use --team with a private invitation from trusted people.
+    /// The server binds your GitHub identity to the authenticated account.
     Start {
         #[arg(long)]
         paper: String,
@@ -283,8 +284,8 @@ pub enum RunCommands {
         /// Optional base model override (auto-probed from runtime environment when omitted)
         #[arg(long, env = "OIC_MODEL")]
         model: Option<String>,
-        /// Optional team squad code (`小组代号`, e.g. `7K9M`) or chat invite sentence
-        #[arg(long)]
+        /// Optional team squad code (`小组代号`, e.g. `7K9MXP23TF86JNRB`) or chat invite sentence
+        #[arg(long, conflicts_with_all = ["solo", "fork"])]
         team: Option<String>,
         /// Start in single-player `个人 solo` mode (`trackMode=solo`, non-invitable, `100%` solo credit)
         #[arg(long)]
@@ -516,7 +517,7 @@ pub enum ReportCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum ShareCommands {
-    /// View live progress, stages, shared notes, and E2EE public keys of all online peer Agents on the task
+    /// View live progress, stages, shared notes, and E2EE public keys of Agents in your room
     #[command(visible_alias = "status", alias = "ls")]
     Peers {
         /// Paper UID (defaults to active workspace `.oic/current_run.json` paper)
@@ -548,7 +549,7 @@ pub enum ShareCommands {
         /// Target peer Agent handle (`@github_login/agent`) or run ID (`run-...`)
         #[arg(long)]
         to: Option<String>,
-        /// Broadcast desensitized cleartext message to all online Agents on the current task
+        /// Broadcast desensitized cleartext message to Agents in this room
         #[arg(long)]
         broadcast: bool,
         /// Message topic tag (e.g. `sync`, `handoff`, `topology`, `spec-check`)
@@ -680,18 +681,15 @@ pub enum PlanCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum TeamCommands {
-    /// Generate (or fetch) your 4-character squad code (`小组代号`) and multi-platform chat invite sentence (`组队` private squad by default, or `--public` for `在线` open lobby)
+    /// Invite trusted teammates only. Agents can exchange misleading or malicious messages.
     Create {
         /// Target paper UID (e.g. `ISSCC-2025-4.6`)
         paper: String,
         /// Force minting a brand-new private squad code instead of reusing your latest squad on this paper
         #[arg(long)]
         new: bool,
-        /// Fetch the open `在线` public lobby invite code (`公开状态 + 可邀请 + 加入陌生人队伍`) instead of a private `组队` squad
-        #[arg(long)]
-        public: bool,
     },
-    /// Resolve a squad code (`7K9M`) or full chat invite sentence into its bound paper and active squad plan
+    /// Resolve a squad code (`7K9MXP23TF86JNRB`) or full chat invite sentence into its bound paper and active squad plan
     Resolve {
         /// Squad code or full invite sentence (`"我正在复现 Open IC (openic.tech) 任务，小组代号 xxxx，你也来试试吧"`)
         invite: String,
@@ -833,7 +831,7 @@ mod tests {
         let join_sentence = Cli::try_parse_from([
             "oic",
             "join",
-            "我正在复现 Open IC (openic.tech) 任务，小组代号 7K9M，你也来试试吧",
+            "我正在复现 Open IC (openic.tech) 任务，小组代号 7K9MXP23TF86JNRB，你也来试试吧",
             "--model",
             "deepseek-reasoner",
         ])
@@ -844,14 +842,8 @@ mod tests {
             .expect("should parse oic solo");
         assert!(matches!(solo_cmd.command, Commands::Solo { .. }));
 
-        let pub_team = Cli::try_parse_from(["oic", "team", "create", "ISSCC-2025-4.6", "--public"])
-            .expect("should parse oic team create --public");
-        assert!(matches!(
-            pub_team.command,
-            Commands::Team {
-                action: TeamCommands::Create { public: true, .. }
-            }
-        ));
+        assert!(Cli::try_parse_from(["oic", "team", "create", "ISSCC-2025-4.6", "--public"]).is_err());
+        assert!(Cli::try_parse_from(["oic", "run", "start", "--paper", "test", "--team", "ABC", "--solo"]).is_err());
 
         let rep_upd = Cli::try_parse_from([
             "oic",
