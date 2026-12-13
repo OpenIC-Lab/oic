@@ -1360,6 +1360,12 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 remote,
             } => {
                 if let Some(bundle_dir) = dir {
+                    let active_run = find_workspace_run().map(|(_, w)| w.run_id);
+                    let _ = gallery_pr::prebind_raw_bundle_dir_author(
+                        &bundle_dir,
+                        &api,
+                        active_run.as_deref(),
+                    );
                     let (mut bundle, violations) = gallery_pr::validate_bundle_dir(&bundle_dir)?;
                     if !violations.is_empty() {
                         if cli.format == OutputFormat::Json {
@@ -1369,7 +1375,6 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         return Err(OicError::Redaction(violations.len(), violations));
                     }
                     if remote {
-                        let active_run = find_workspace_run().map(|(_, w)| w.run_id);
                         let _ = gallery_pr::enforce_token_bound_bundle_author(
                             &api,
                             &mut bundle,
@@ -1447,6 +1452,11 @@ fn execute(cli: Cli) -> Result<(), OicError> {
             } => {
                 let run_id = resolve_run_id(run)?;
                 if let Some(bundle_dir) = dir {
+                    let _ = gallery_pr::prebind_raw_bundle_dir_author(
+                        &bundle_dir,
+                        &api,
+                        Some(&run_id),
+                    );
                     let (mut bundle, mut violations) = gallery_pr::validate_bundle_dir(&bundle_dir)?;
                     if let Some(ref rev_note) = note {
                         violations.extend(redact::scan_text("report.note", rev_note));
@@ -1458,7 +1468,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         }
                         return Err(OicError::Redaction(violations.len(), violations));
                     }
-                    let bound_login = gallery_pr::enforce_token_bound_bundle_author(
+                    let mut bound_login = gallery_pr::enforce_token_bound_bundle_author(
                         &api,
                         &mut bundle,
                         Some(&run_id),
@@ -1477,6 +1487,11 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         None,
                         None,
                     )?;
+                    if let Some(server_login) =
+                        gallery_pr::apply_server_mode_attribution(&mut bundle, &report)
+                    {
+                        bound_login = server_login;
+                    }
 
                     if !cli.quiet {
                         let action_verb = if updated { "Updated" } else { "Published" };
@@ -1599,6 +1614,12 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 note,
                 pr_only,
             } => {
+                let run_id_opt = resolve_run_id(run).ok();
+                let _ = gallery_pr::prebind_raw_bundle_dir_author(
+                    &dir,
+                    &api,
+                    run_id_opt.as_deref(),
+                );
                 let (mut bundle, mut violations) = gallery_pr::validate_bundle_dir(&dir)?;
                 if let Some(ref rev_note) = note {
                     violations.extend(redact::scan_text("report.note", rev_note));
@@ -1618,8 +1639,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         )
                     })?;
 
-                let run_id_opt = resolve_run_id(run).ok();
-                let bound_login = gallery_pr::enforce_token_bound_bundle_author(
+                let mut bound_login = gallery_pr::enforce_token_bound_bundle_author(
                     &api,
                     &mut bundle,
                     run_id_opt.as_deref(),
@@ -1650,6 +1670,11 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                                     rep.revision.max(1),
                                     bundle.slug
                                 );
+                            }
+                            if let Some(server_login) =
+                                gallery_pr::apply_server_mode_attribution(&mut bundle, &rep)
+                            {
+                                bound_login = Some(server_login);
                             }
                             live_report_opt = Some(rep);
                         }

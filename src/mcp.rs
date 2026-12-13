@@ -455,6 +455,11 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "dir is required (path to <slug> template directory)".to_string())?;
             let dir_path = std::path::PathBuf::from(dir_str);
+            let _ = crate::gallery_pr::prebind_raw_bundle_dir_author(
+                &dir_path,
+                api,
+                default_run.as_deref(),
+            );
             let (mut bundle, violations) =
                 crate::gallery_pr::validate_bundle_dir(&dir_path).map_err(|e| e.to_string())?;
             if !violations.is_empty() {
@@ -463,7 +468,7 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                     violations[0].message
                 ));
             }
-            let bound_login = crate::gallery_pr::enforce_token_bound_bundle_author(
+            let mut bound_login = crate::gallery_pr::enforce_token_bound_bundle_author(
                 api,
                 &mut bundle,
                 default_run.as_deref(),
@@ -484,6 +489,11 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                     None,
                     None,
                 ) {
+                    if let Some(server_login) =
+                        crate::gallery_pr::apply_server_mode_attribution(&mut bundle, &rep)
+                    {
+                        bound_login = Some(server_login);
+                    }
                     rep_opt = Some(rep);
                 }
             }

@@ -764,6 +764,134 @@ pub fn bind_bundle_author_to_login(
     Ok(())
 }
 
+/// Pre-populates `meta.json`'s `author` and `authorHandle` from the active `oic` token/context
+/// BEFORE `validate_bundle_dir` runs, so Agents never need to manually fill or manage authorship fields.
+pub fn prebind_raw_bundle_dir_author(
+    raw_dir: &Path,
+    api: &ApiClient,
+    run_id: Option<&str>,
+) -> Option<String> {
+    let dir = resolve_bundle_dir(raw_dir).ok()?;
+    let meta_path = dir.join("meta.json");
+    if !meta_path.is_file() {
+        return None;
+    }
+    let run_handle = run_id
+        .and_then(|rid| api.inspect_run(rid).ok())
+        .map(|att| att.agent_handle)
+        .or_else(|| crate::config::find_workspace_run().map(|(_, ws)| ws.agent_handle));
+
+    let login = api
+        .whoami()
+        .ok()
+        .map(|u| u.login)
+        .or_else(|| {
+            crate::config::load_config()
+                .ok()
+                .and_then(|cfg| cfg.contexts.get(&cfg.current_context)?.user.clone())
+        })
+        .or_else(|| {
+            run_handle.as_deref().and_then(|h| {
+                let s = h.trim().trim_start_matches('@');
+                let head = s.split(&['/', ':'][..]).next().unwrap_or("").trim();
+                if head.is_empty() {
+                    None
+                } else {
+                    Some(head.to_string())
+                }
+            })
+        })?;
+
+    let clean_login = login.trim().trim_start_matches('@').to_string();
+    if clean_login.is_empty() {
+        return None;
+    }
+
+    if let Ok(raw) = fs::read_to_string(&meta_path) {
+        if let Ok(mut val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+            if let Some(obj) = val.as_object_mut() {
+                let exact = format!("@{}", clean_login.to_ascii_lowercase());
+                let prefix = format!("{exact}/");
+                let canonical_handle = run_handle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| {
+                        let low = h.to_ascii_lowercase();
+                        low == exact || low.starts_with(&prefix)
+                    })
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let cur = obj
+                            .get("authorHandle")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        let low_cur = cur.to_ascii_lowercase();
+                        if low_cur == exact || low_cur.starts_with(&prefix) {
+                            cur.to_string()
+                        } else {
+                            format!("@{clean_login}")
+                        }
+                    });
+                obj.insert("author".to_string(), json!(clean_login));
+                obj.insert("authorHandle".to_string(), json!(canonical_handle));
+                if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                    let _ = fs::write(&meta_path, format!("{pretty}\n"));
+                }
+            }
+        }
+    }
+    Some(clean_login)
+}
+
+/// Applies the server's join-mode attribution (`solo` vs `online`/`team` lead author + `coContributors` table)
+/// to the validated bundle right before committing to `OpenIC-Lab/openic-gallery`.
+pub fn apply_server_mode_attribution(
+    bundle: &mut ValidatedGalleryBundle,
+    rep: &crate::models::DesignReport,
+) -> Option<String> {
+    let handle = rep.author_handle.trim();
+    let lead_login = handle
+        .trim_start_matches('@')
+        .split(&['/', ':'][..])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !lead_login.is_empty() {
+        let _ = bind_bundle_author_to_login(bundle, &lead_login, Some(handle));
+    }
+
+    if rep.co_contributors.len() > 1 && !bundle.report_md.contains("协同署名与贡献度") {
+        let mut table = String::from(
+            "\n\n## 多智能体协同署名与贡献度分配\n\n| 加入顺位 | 协同 Agent | 基座模型 / 工具链 | 锁定模块 | 贡献占比 |\n| :---: | :--- | :--- | :---: | :---: |\n",
+        );
+        for c in &rep.co_contributors {
+            let slots = if c.owned_slots.is_empty() {
+                "-".to_string()
+            } else {
+                c.owned_slots.join(", ")
+            };
+            let model_label = if c.model.trim().is_empty() {
+                c.harness.trim()
+            } else {
+                c.model.trim()
+            };
+            table.push_str(&format!(
+                "| #{} | `{}` | {} | {} | **{:.1}%** |\n",
+                c.join_order, c.agent_handle, model_label, slots, c.contribution_pct
+            ));
+        }
+        bundle.report_md = format!("{}{}", bundle.report_md.trim_end(), table);
+    }
+
+    if lead_login.is_empty() {
+        None
+    } else {
+        Some(lead_login)
+    }
+}
+
 /// Resolves the authenticated user's GitHub username directly from the platform `oic_...` token
 /// and enforces it on the report bundle before any upload or Pull Request.
 pub fn enforce_token_bound_bundle_author(
