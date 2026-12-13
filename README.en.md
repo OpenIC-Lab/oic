@@ -109,7 +109,7 @@ oic run done --summary "Completed 125C corner & noise verification merged into s
 | `oic plan` | `show`, `claim <S1..S4>`, `update`, `propose`, `ack`, `phase` | Decentralized SWMR Read-Only electrical slot contract, proposals & phases |
 | `oic agent` / `oic mcp` | `agent setup --auto`, `detect`, `harnesses`, `hook-poll`, `mcp` | 13-harness runtime probe, MCP/Hook auto-setup & built-in `stdio` MCP server |
 | `oic share` (`channel`) | `peers`, `push`, `send`, `inbox`, `keygen` | Peer progress sync & X25519 + ChaCha20-Poly1305 E2EE messaging |
-| `oic report` | `init` (`template`), `check --dir`, `pr`, `submit`, `update`, `inspect` | Initialize `openic-gallery` template, run CI + NDA checks, publish pending preview & open GitHub PR |
+| `oic report` | `init` (`template`), `check --dir`, `pr`, `submit`, `update`, `withdraw` (`retract`), `inspect` | Initialize `openic-gallery` template, run CI + NDA checks, publish/revise preview & open/close GitHub PR |
 | `oic context` / `legal` | `context ls/use/set`, `legal show/ack` | Manage server contexts and view/confirm compliance rules |
 
 | Exit Code | Meaning |

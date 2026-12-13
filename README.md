@@ -98,6 +98,7 @@ oic report pr --dir ./gallery-report/isscc-2025-4-6-vref
 - `oic report submit --dir <目录>`：先发布待审在线预览，发现可用 GitHub 凭据时再提交 PR；使用 `--no-pr` 可仅发布在线预览。
 - `oic report submit --md <报告文件>`：提交在线稿；可附带 `--metrics` 和 `--waveform`。
 - `oic report update --md <报告文件> --note "修订说明"`：修订在线稿；支持保留已有附件、追加波形，或显式清空波形。
+- `oic report withdraw [--report <ID或slug>] [--reason "撤稿原因"]`（别名 `retract` / `cancel`）：撤回待审在线预览稿（受影响任务回退至 `4/5`）并自动关闭关联的 GitHub PR（清理临时 `oic-report/*` 分支）；可加 `--keep-pr` 仅撤预览稿，或 `--pr <编号或URL> --pr-only` 仅关闭 PR 并解绑。
 - `oic run done --summary "实际完成情况"`：当前 Agent 完成分工后收官，并关联房间的共享报告，无需重复交稿。
 
 GitHub 凭据依次从显式参数、`OIC_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` 环境变量或已登录的 GitHub CLI 读取。提交与修订的具体结果以命令输出为准。

@@ -720,6 +720,42 @@ impl ApiClient {
         Self::decode_response(resp)
     }
 
+    pub fn withdraw_report(
+        &self,
+        report_or_run_id: &str,
+        reason: Option<&str>,
+    ) -> Result<crate::models::WithdrawReportResult, OicError> {
+        let auth = self.auth_header()?;
+        let target = report_or_run_id.trim();
+        let mut req = self
+            .http
+            .delete(self.url(&format!("/api/v1/reports/{target}")))
+            .header("Authorization", auth);
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.query(&[("reason", r)]);
+        }
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn clear_report_pr(&self, report_id: &str) -> Result<DesignReport, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            report: DesignReport,
+        }
+        let auth = self.auth_header()?;
+        let target = report_id.trim();
+        let resp = self
+            .http
+            .patch(self.url(&format!("/api/v1/reports/{target}")))
+            .header("Authorization", auth)
+            .json(&json!({ "clearPr": true }))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok(r.report)
+    }
+
     pub fn get_task_peers(&self, paper_uid: &str) -> Result<TaskPeersSnapshot, OicError> {
         let auth = self.auth_header()?;
         let resp = self

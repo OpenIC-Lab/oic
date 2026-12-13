@@ -446,6 +446,15 @@ pub struct DesignReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WithdrawReportResult {
+    pub withdrawn: bool,
+    pub report: DesignReport,
+    #[serde(default)]
+    pub affected_run_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GalleryTemplateBundle {
     pub slug: String,
     pub note_number: String,

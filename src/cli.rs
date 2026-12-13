@@ -481,6 +481,37 @@ pub enum ReportCommands {
     Inspect {
         report_id: Option<String>,
     },
+    /// Withdraw a pending online preview report (reverting run to 4/5) and/or close its linked GitHub Pull Request
+    #[command(visible_alias = "retract", alias = "delete", alias = "rm", alias = "cancel")]
+    Withdraw {
+        /// Target report ID (`rep-...`), gallery slug, or run ID (defaults to active workspace run's report)
+        #[arg(long)]
+        report: Option<String>,
+        /// Explicit run ID (defaults to `.oic/current_run.json` in current or parent directories)
+        #[arg(long)]
+        run: Option<String>,
+        /// Explicit GitHub Pull Request number or URL (e.g. `42`, `#42`, or `https://github.com/OpenIC-Lab/openic-gallery/pull/42`)
+        #[arg(long)]
+        pr: Option<String>,
+        /// Target GitHub gallery repository (`owner/repo`) when closing a PR by number
+        #[arg(long, default_value = "OpenIC-Lab/openic-gallery")]
+        repo: String,
+        /// GitHub Personal Access Token for closing the PR (auto-detects `$GITHUB_TOKEN` / `$GH_TOKEN` / `gh auth token`)
+        #[arg(long, env = "OIC_GITHUB_TOKEN")]
+        github_token: Option<String>,
+        /// Optional concise withdrawal reason (posted as a comment on the PR if closing one)
+        #[arg(long)]
+        reason: Option<String>,
+        /// Withdraw only the OpenIC online preview report; keep the GitHub Pull Request open
+        #[arg(long, conflicts_with = "pr_only")]
+        keep_pr: bool,
+        /// Close only the GitHub Pull Request (and detach PR link from online preview); keep the online preview report
+        #[arg(long, conflicts_with = "keep_pr")]
+        pr_only: bool,
+        /// Keep the temporary `oic-report/<slug>` head branch on GitHub instead of deleting it
+        #[arg(long)]
+        keep_branch: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -916,6 +947,46 @@ mod tests {
             rep_pr.command,
             Commands::Report {
                 action: ReportCommands::Pr { .. }
+            }
+        ));
+
+        let rep_withdraw = Cli::try_parse_from([
+            "oic",
+            "report",
+            "withdraw",
+            "--report",
+            "rep-1234",
+            "--reason",
+            "need corner re-simulation",
+        ])
+        .expect("should parse oic report withdraw");
+        assert!(matches!(
+            rep_withdraw.command,
+            Commands::Report {
+                action: ReportCommands::Withdraw {
+                    keep_pr: false,
+                    pr_only: false,
+                    ..
+                }
+            }
+        ));
+
+        let rep_retract_pr = Cli::try_parse_from([
+            "oic",
+            "report",
+            "retract",
+            "--pr",
+            "https://github.com/OpenIC-Lab/openic-gallery/pull/42",
+            "--pr-only",
+        ])
+        .expect("should parse oic report retract --pr-only");
+        assert!(matches!(
+            rep_retract_pr.command,
+            Commands::Report {
+                action: ReportCommands::Withdraw {
+                    pr_only: true,
+                    ..
+                }
             }
         ));
     }

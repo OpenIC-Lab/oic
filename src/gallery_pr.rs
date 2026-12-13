@@ -17,7 +17,7 @@ use crate::client::ApiClient;
 use crate::models::{GalleryTemplateBundle, OicError, Violation};
 use crate::redact;
 
-const DEFAULT_GALLERY_REPO: &str = "OpenIC-Lab/openic-gallery";
+pub const DEFAULT_GALLERY_REPO: &str = "OpenIC-Lab/openic-gallery";
 
 const REQUIRED_TEXT_FIELDS: &[&str] = &[
     "slug",
@@ -1476,6 +1476,235 @@ pub fn submit_github_pull_request(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedGalleryPr {
+    pub repo: String,
+    pub pr_number: i32,
+    pub pr_url: String,
+    pub already_closed: bool,
+    pub commented: bool,
+    pub branch_deleted: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub deleted_branch: String,
+}
+
+/// Parses a GitHub Pull Request reference in any of these forms:
+/// - `https://github.com/<owner>/<repo>/pull/<number>`
+/// - `<owner>/<repo>#<number>`
+/// - `#<number>` or `<number>` (uses `default_repo`)
+pub fn parse_pr_ref(pr_ref: &str, default_repo: &str) -> Result<(String, i32), OicError> {
+    let trimmed = pr_ref.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(OicError::General("empty Pull Request reference".to_string()));
+    }
+    let url_re = Regex::new(
+        r"^https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)(?:/.*)?$",
+    )
+    .unwrap();
+    if let Some(caps) = url_re.captures(trimmed) {
+        let repo = caps[1].to_string();
+        let num: i32 = caps[2]
+            .parse()
+            .map_err(|_| OicError::General(format!("invalid PR number in URL: {trimmed}")))?;
+        if num <= 0 {
+            return Err(OicError::General(format!("invalid PR number: {trimmed}")));
+        }
+        return Ok((repo, num));
+    }
+    if let Some((repo_part, num_part)) = trimmed.split_once('#') {
+        let num: i32 = num_part
+            .trim()
+            .parse()
+            .map_err(|_| OicError::General(format!("invalid PR number: {trimmed}")))?;
+        if num <= 0 {
+            return Err(OicError::General(format!("invalid PR number: {trimmed}")));
+        }
+        let repo = if repo_part.trim().is_empty() {
+            default_repo.trim().to_string()
+        } else {
+            repo_part.trim().to_string()
+        };
+        if !repo.contains('/') {
+            return Err(OicError::General(format!(
+                "invalid repository in PR reference '{trimmed}' (expected owner/repo#number)"
+            )));
+        }
+        return Ok((repo, num));
+    }
+    let num: i32 = trimmed
+        .parse()
+        .map_err(|_| {
+            OicError::General(format!(
+                "invalid Pull Request reference '{trimmed}' (expected PR number, #number, owner/repo#number, or GitHub PR URL)"
+            ))
+        })?;
+    if num <= 0 {
+        return Err(OicError::General(format!("invalid PR number: {trimmed}")));
+    }
+    let repo = default_repo.trim();
+    let repo = if repo.is_empty() {
+        DEFAULT_GALLERY_REPO
+    } else {
+        repo
+    };
+    Ok((repo.to_string(), num))
+}
+
+/// Closes an open Pull Request on `OpenIC-Lab/openic-gallery` (or custom `repo_override`),
+/// optionally posts a withdrawal comment, and cleans up the temporary `oic-report/*` head branch.
+pub fn close_github_pull_request(
+    repo_override: Option<&str>,
+    pr_number: i32,
+    github_token: &str,
+    reason: Option<&str>,
+    delete_branch: bool,
+) -> Result<ClosedGalleryPr, OicError> {
+    if pr_number <= 0 {
+        return Err(OicError::General(format!("invalid PR number: {pr_number}")));
+    }
+    let target_repo = repo_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_GALLERY_REPO);
+    if !target_repo.contains('/') {
+        return Err(OicError::General(format!(
+            "invalid gallery repo '{target_repo}' (expected owner/repo)"
+        )));
+    }
+
+    let http = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(format!("oic-cli/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| OicError::Network(e.to_string()))?;
+    let auth_val = format!("Bearer {}", github_token.trim());
+
+    let gh_req = |method: reqwest::Method,
+                  path: &str,
+                  body: Option<&Value>|
+     -> Result<(u16, Value), OicError> {
+        let mut req = http
+            .request(method, format!("https://api.github.com{path}"))
+            .header("Authorization", &auth_val)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        let code = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        let val = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        Ok((code, val))
+    };
+
+    // 1. Inspect Pull Request state
+    let (get_code, pr_val) = gh_req(
+        reqwest::Method::GET,
+        &format!("/repos/{target_repo}/pulls/{pr_number}"),
+        None,
+    )?;
+    if get_code == 404 {
+        return Err(OicError::General(format!(
+            "Pull Request #{pr_number} not found in {target_repo}"
+        )));
+    }
+    if get_code != 200 {
+        return Err(gh_req_error(
+            &format!("inspect PR #{pr_number}"),
+            get_code,
+            &pr_val.to_string(),
+        ));
+    }
+
+    let pr_url = pr_val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://github.com/{target_repo}/pull/{pr_number}"));
+
+    if pr_val
+        .get("merged")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Err(OicError::General(format!(
+            "Pull Request #{pr_number} ({pr_url}) has already been merged into {target_repo} and cannot be closed"
+        )));
+    }
+
+    let state = pr_val
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("open");
+    let already_closed = state.eq_ignore_ascii_case("closed");
+    let mut commented = false;
+
+    // 2. Post optional withdrawal comment & close PR if currently open
+    if !already_closed {
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            let comment_body = format!("Withdrawn via `oic report withdraw`: {r}");
+            if let Ok((c_code, _)) = gh_req(
+                reqwest::Method::POST,
+                &format!("/repos/{target_repo}/issues/{pr_number}/comments"),
+                Some(&json!({ "body": comment_body })),
+            ) {
+                commented = c_code == 201;
+            }
+        }
+
+        let (patch_code, patch_val) = gh_req(
+            reqwest::Method::PATCH,
+            &format!("/repos/{target_repo}/pulls/{pr_number}"),
+            Some(&json!({ "state": "closed" })),
+        )?;
+        if patch_code != 200 {
+            return Err(gh_req_error(
+                &format!("close PR #{pr_number}"),
+                patch_code,
+                &patch_val.to_string(),
+            ));
+        }
+    }
+
+    // 3. Best-effort cleanup of temporary `oic-report/*` head branch
+    let mut branch_deleted = false;
+    let mut deleted_branch = String::new();
+    if delete_branch {
+        let head_ref = pr_val
+            .pointer("/head/ref")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let head_repo_full = pr_val
+            .pointer("/head/repo/full_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if head_ref.starts_with("oic-report/") && !head_repo_full.is_empty() {
+            if let Ok((del_code, _)) = gh_req(
+                reqwest::Method::DELETE,
+                &format!("/repos/{head_repo_full}/git/refs/heads/{head_ref}"),
+                None,
+            ) {
+                if del_code == 204 {
+                    branch_deleted = true;
+                    deleted_branch = format!("{head_repo_full}:{head_ref}");
+                }
+            }
+        }
+    }
+
+    Ok(ClosedGalleryPr {
+        repo: target_repo.to_string(),
+        pr_number,
+        pr_url,
+        already_closed,
+        commented,
+        branch_deleted,
+        deleted_branch,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1586,5 +1815,30 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_pr_references_across_url_short_and_numeric_formats() {
+        assert_eq!(
+            parse_pr_ref(
+                "https://github.com/OpenIC-Lab/openic-gallery/pull/42",
+                DEFAULT_GALLERY_REPO
+            )
+            .unwrap(),
+            ("OpenIC-Lab/openic-gallery".to_string(), 42)
+        );
+        assert_eq!(
+            parse_pr_ref("OpenIC-Lab/openic-gallery#7", DEFAULT_GALLERY_REPO).unwrap(),
+            ("OpenIC-Lab/openic-gallery".to_string(), 7)
+        );
+        assert_eq!(
+            parse_pr_ref("#15", DEFAULT_GALLERY_REPO).unwrap(),
+            ("OpenIC-Lab/openic-gallery".to_string(), 15)
+        );
+        assert_eq!(
+            parse_pr_ref("9", "acme/custom-gallery").unwrap(),
+            ("acme/custom-gallery".to_string(), 9)
+        );
+        assert!(parse_pr_ref("not-a-pr", DEFAULT_GALLERY_REPO).is_err());
     }
 }

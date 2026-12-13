@@ -1865,6 +1865,159 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     println!("\n{}", report.report_md);
                 }
             }
+
+            ReportCommands::Withdraw {
+                report,
+                run,
+                pr,
+                repo,
+                github_token,
+                reason,
+                keep_pr,
+                pr_only,
+                keep_branch,
+            } => {
+                if let Some(ref r) = reason {
+                    let violations = redact::scan_text("report.withdrawReason", r);
+                    if !violations.is_empty() {
+                        if cli.format == OutputFormat::Json {
+                            emit_violations_stderr(&violations, OutputFormat::Json);
+                            return Err(OicError::Redaction(violations.len(), Vec::new()));
+                        }
+                        return Err(OicError::Redaction(violations.len(), violations));
+                    }
+                }
+
+                // Resolve optional live preview target (`rep-...`, gallery slug, or `run-...`)
+                let explicit_target = report
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| resolve_run_id(run).ok());
+
+                if !pr_only && explicit_target.is_none() {
+                    return Err(OicError::General(
+                        "specify `--report <REPORT_ID_OR_SLUG>`, `--run <RUN_ID>`, run inside an active workspace, or pass `--pr <PR_NUM_OR_URL> --pr-only`".to_string(),
+                    ));
+                }
+
+                // Inspect live report first so we can discover linked PR metadata before deleting
+                let inspected_report = if let Some(ref target) = explicit_target {
+                    match api.inspect_report(target) {
+                        Ok(rep) => Some(rep),
+                        Err(e) if pr_only && pr.is_some() => {
+                            let _ = e;
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
+
+                // Resolve target GitHub PR (explicit `--pr` takes precedence over report's linked PR)
+                let resolved_pr: Option<(String, i32)> = if let Some(ref pr_ref) = pr {
+                    Some(gallery_pr::parse_pr_ref(pr_ref, &repo)?)
+                } else if let Some(ref rep) = inspected_report {
+                    if !rep.pr_url.trim().is_empty() {
+                        gallery_pr::parse_pr_ref(&rep.pr_url, &repo).ok()
+                    } else if rep.pr_number > 0 {
+                        Some((repo.clone(), rep.pr_number))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if pr_only && resolved_pr.is_none() {
+                    return Err(OicError::General(
+                        "no GitHub Pull Request found to close (pass `--pr <NUMBER_OR_URL>` or ensure the report has a linked PR)".to_string(),
+                    ));
+                }
+
+                // Step 1: Close linked/specified GitHub PR unless `--keep-pr`
+                let mut closed_pr: Option<gallery_pr::ClosedGalleryPr> = None;
+                if !keep_pr {
+                    if let Some((pr_repo, pr_num)) = resolved_pr {
+                        let gh_tok = gallery_pr::discover_github_token(github_token.as_deref())
+                            .ok_or_else(|| {
+                                OicError::Auth(format!(
+                                    "GitHub token required to close Pull Request #{pr_num} on {pr_repo} (pass `--github-token <PAT>`, export `GITHUB_TOKEN`, run `gh auth login`, or pass `--keep-pr` to withdraw only the OpenIC online preview)"
+                                ))
+                            })?;
+                        let closed = gallery_pr::close_github_pull_request(
+                            Some(&pr_repo),
+                            pr_num,
+                            &gh_tok,
+                            reason.as_deref(),
+                            !keep_branch,
+                        )?;
+                        if !cli.quiet {
+                            let state_label = if closed.already_closed {
+                                "Pull Request already closed"
+                            } else {
+                                "Closed Pull Request"
+                            };
+                            eprintln!(
+                                "[PR] {} #{} on {} -> {}{}",
+                                state_label,
+                                closed.pr_number,
+                                closed.repo,
+                                closed.pr_url,
+                                if closed.branch_deleted {
+                                    format!(" (deleted branch {})", closed.deleted_branch)
+                                } else {
+                                    String::new()
+                                }
+                            );
+                        }
+                        closed_pr = Some(closed);
+                    }
+                }
+
+                // Step 2: Withdraw online preview on OpenIC (or detach closed PR if `--pr-only`)
+                let mut withdrawn_result: Option<models::WithdrawReportResult> = None;
+                let mut detached_report: Option<models::DesignReport> = None;
+                if !pr_only {
+                    let target_id = inspected_report
+                        .as_ref()
+                        .map(|r| r.id.clone())
+                        .or(explicit_target)
+                        .unwrap();
+                    let res = api.withdraw_report(&target_id, reason.as_deref())?;
+                    if !cli.quiet {
+                        eprintln!(
+                            "[Preview] Withdrew pending preview report {} on {} (reverted {} run(s) back to 4/5 simulated).",
+                            res.report.id,
+                            res.report.paper_uid,
+                            res.affected_run_ids.len()
+                        );
+                    }
+                    withdrawn_result = Some(res);
+                } else if let Some(ref rep) = inspected_report {
+                    if let Ok(updated) = api.clear_report_pr(&rep.id) {
+                        if !cli.quiet {
+                            eprintln!(
+                                "[Preview] Kept online preview {} and detached closed PR metadata (status={}).",
+                                updated.id, updated.review_status
+                            );
+                        }
+                        detached_report = Some(updated);
+                    }
+                }
+
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "withdrawnPreview": withdrawn_result,
+                        "detachedPreview": detached_report,
+                        "closedPullRequest": closed_pr,
+                    }))?;
+                } else if let Some(ref w) = withdrawn_result {
+                    println!("{}", w.report.id);
+                } else if let Some(ref c) = closed_pr {
+                    println!("{}", c.pr_url);
+                }
+            }
         },
 
         Commands::Share { action } => match action {

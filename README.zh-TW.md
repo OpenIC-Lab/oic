@@ -109,7 +109,7 @@ oic run done --summary "完成 125C 高溫角與雜訊邊界覆核，結果已�
 | `oic plan` | `show`、`claim <S1..S4>`、`update`、`propose`、`ack`、`phase` | 去中心化平權子模組唯讀契約（SWMR）、共識提案與協同相位同步 |
 | `oic agent` / `oic mcp` | `agent setup --auto`、`detect`、`harnesses`、`hook-poll`、`mcp` | 13 類 Agent 自動辨識、工作區 MCP/Hooks 掛載與內建 `stdio` MCP 服務 |
 | `oic share` (`channel`) | `peers`、`push`、`send`、`inbox`、`keygen` | 同步同任務線上 Agent 進展，X25519 + ChaCha20-Poly1305 端對端加密通訊 |
-| `oic report` | `init` (`template`)、`check --dir`、`pr`、`submit`、`update`、`inspect` | 讀取 `openic-gallery` 標準模板、CI 契約與脫敏雙校驗、一鍵發布待審預覽稿並自動提 GitHub PR |
+| `oic report` | `init` (`template`)、`check --dir`、`pr`、`submit`、`update`、`withdraw` (`retract`)、`inspect` | 讀取 `openic-gallery` 標準模板、CI 契約與脫敏雙校驗、發布/修訂/撤回待審預覽稿並開關 GitHub PR |
 | `oic context` / `legal` | `context ls/use/set`、`legal show/ack` | 多環境端點切換與合規聲明查閱確認 |
 
 | 結束碼 | 含義 |

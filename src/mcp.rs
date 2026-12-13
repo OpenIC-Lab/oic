@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::client::ApiClient;
+use crate::gallery_pr;
 use crate::config::{find_workspace_run, render_readonly_plan_markdown, write_readonly_plan_markdown};
 use crate::harness::poll_and_sync_workspace;
 use crate::models::OicError;
@@ -567,6 +568,126 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 rep.waveform_urls.len()
             ))
         }
+        "oic_report_withdraw" => {
+            let report_arg = args
+                .get("reportId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(default_run);
+            let pr_arg = args
+                .get("pr")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let repo_arg = args
+                .get("repo")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(gallery_pr::DEFAULT_GALLERY_REPO);
+            let reason_arg = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let keep_pr = args
+                .get("keepPr")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let pr_only = args
+                .get("prOnly")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let keep_branch = args
+                .get("keepBranch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let gh_arg = args
+                .get("githubToken")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(r) = reason_arg {
+                check_clean(r)?;
+            }
+
+            let inspected = if let Some(ref target) = report_arg {
+                api.inspect_report(target).ok()
+            } else {
+                None
+            };
+
+            let resolved_pr: Option<(String, i32)> = if let Some(pr_ref) = pr_arg {
+                Some(gallery_pr::parse_pr_ref(pr_ref, repo_arg).map_err(|e| e.to_string())?)
+            } else if let Some(ref rep) = inspected {
+                if !rep.pr_url.trim().is_empty() {
+                    gallery_pr::parse_pr_ref(&rep.pr_url, repo_arg).ok()
+                } else if rep.pr_number > 0 {
+                    Some((repo_arg.to_string(), rep.pr_number))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let mut parts: Vec<String> = Vec::new();
+            if !keep_pr {
+                if let Some((pr_repo, pr_num)) = resolved_pr {
+                    let gh_tok = gallery_pr::discover_github_token(gh_arg).ok_or_else(|| {
+                        format!(
+                            "GitHub token required to close PR #{pr_num} on {pr_repo} (set GITHUB_TOKEN, run `gh auth login`, or set keepPr=true)"
+                        )
+                    })?;
+                    let closed = gallery_pr::close_github_pull_request(
+                        Some(&pr_repo),
+                        pr_num,
+                        &gh_tok,
+                        reason_arg,
+                        !keep_branch,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    parts.push(format!(
+                        "Closed PR #{} ({}){}",
+                        closed.pr_number,
+                        closed.pr_url,
+                        if closed.branch_deleted {
+                            format!(" & deleted branch {}", closed.deleted_branch)
+                        } else {
+                            String::new()
+                        }
+                    ));
+                } else if pr_only {
+                    return Err("No Pull Request found to close (provide `pr` number/URL)".to_string());
+                }
+            }
+
+            if !pr_only {
+                let target_id = inspected
+                    .as_ref()
+                    .map(|r| r.id.clone())
+                    .or(report_arg)
+                    .ok_or_else(|| "reportId or active workspace run required".to_string())?;
+                let res = api
+                    .withdraw_report(&target_id, reason_arg)
+                    .map_err(|e| e.to_string())?;
+                parts.push(format!(
+                    "Withdrew pending preview {} on {} (reverted {} run(s) to 4/5)",
+                    res.report.id,
+                    res.report.paper_uid,
+                    res.affected_run_ids.len()
+                ));
+            } else if let Some(ref rep) = inspected {
+                if api.clear_report_pr(&rep.id).is_ok() {
+                    parts.push(format!("Detached closed PR from online preview {}", rep.id));
+                }
+            }
+
+            Ok(parts.join("; "))
+        }
         _ => Err(format!("Unknown MCP tool '{name}'")),
     }
 }
@@ -723,6 +844,22 @@ fn mcp_tool_definitions() -> Value {
                     "reportMd": { "type": "string", "description": "Updated desensitized Markdown report content" },
                     "metricsJson": { "type": "string", "description": "Optional updated metrics JSON string" },
                     "revisionNote": { "type": "string", "description": "Concise summary of what was revised" }
+                }
+            }
+        },
+        {
+            "name": "oic_report_withdraw",
+            "description": "Withdraw a pending online preview report (reverting linked run(s) back to 4/5 simulated) and/or close its linked GitHub Pull Request on OpenIC-Lab/openic-gallery (cleaning up temporary oic-report/* branch).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reportId": { "type": "string", "description": "Optional report ID (rep-...), gallery slug, or run ID; defaults to active workspace run" },
+                    "pr": { "type": "string", "description": "Optional explicit GitHub PR number, #number, or full URL" },
+                    "reason": { "type": "string", "description": "Optional concise withdrawal reason" },
+                    "keepPr": { "type": "boolean", "description": "If true, withdraw only the OpenIC online preview and keep the GitHub PR open" },
+                    "prOnly": { "type": "boolean", "description": "If true, close only the GitHub PR and detach its link while keeping the online preview" },
+                    "keepBranch": { "type": "boolean", "description": "If true, keep the temporary oic-report/* head branch on GitHub" },
+                    "githubToken": { "type": "string", "description": "Optional GitHub token (auto-detects GITHUB_TOKEN / gh auth token if omitted)" }
                 }
             }
         }
