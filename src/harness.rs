@@ -219,22 +219,135 @@ fn detect_proxy_provider_from_base_urls() -> Option<(&'static str, &'static str)
     }
 }
 
-fn sniff_model_from_home_config(harness_id: &str) -> Option<String> {
+/// Preserves the complete model identifier (never rounding sub-versions like `6.3` or dropping
+/// codenames like `Astra`). For lowercase `gpt-*` config IDs (such as `gpt-6.3-astra` in
+/// `~/.codex/config.toml`), normalizes casing to `GPT-6.3-Astra`; mixed-case strings passed
+/// explicitly by the user are preserved verbatim.
+pub fn format_exact_model_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let has_upper = trimmed.chars().any(|c| c.is_ascii_uppercase());
+    if !has_upper && trimmed.to_ascii_lowercase().starts_with("gpt-") {
+        let parts: Vec<String> = trimmed
+            .split('-')
+            .enumerate()
+            .map(|(idx, seg)| {
+                if idx == 0 {
+                    "GPT".to_string()
+                } else if seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && seg.chars().all(|c| c.is_ascii_alphabetic())
+                {
+                    let mut chs = seg.chars();
+                    match chs.next() {
+                        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chs.as_str()),
+                        None => String::new(),
+                    }
+                } else {
+                    seg.to_string()
+                }
+            })
+            .collect();
+        return parts.join("-");
+    }
+    trimmed.to_string()
+}
+
+/// If an Agent passed a coarse/rounded major-family string (e.g. `--model "GPT-6"` or `"Claude 4"`)
+/// while the local CLI config file (`~/.codex/config.toml`, `~/.claude/settings.json`, etc.) specifies
+/// a strictly more specific sub-version/codename starting with that prefix (e.g. `gpt-6.3-astra`),
+/// prefer the complete non-rounded model identifier (`GPT-6.3-Astra`).
+pub fn refine_coarse_model_with_sniffed(explicit: &str, sniffed: Option<&str>) -> String {
+    let exp_trim = explicit.trim();
+    if let Some(sn) = sniffed.map(str::trim).filter(|s| !s.is_empty()) {
+        let exp_norm = exp_trim.to_ascii_lowercase().replace(' ', "-");
+        let sn_norm = sn.to_ascii_lowercase().replace(' ', "-");
+        if sn_norm.len() > exp_norm.len()
+            && (sn_norm.starts_with(&format!("{exp_norm}."))
+                || sn_norm.starts_with(&format!("{exp_norm}-")))
+        {
+            return format_exact_model_display(sn);
+        }
+    }
+    format_exact_model_display(exp_trim)
+}
+
+fn infer_harness_from_label(raw: &str) -> Option<(&'static str, &'static str)> {
+    let l = raw.trim().to_ascii_lowercase();
+    if l.is_empty() || l == "auto" {
+        return None;
+    }
+    if l.contains("codex") {
+        Some(("codex", "Codex"))
+    } else if l.contains("antigravity") || l == "agy" || l.starts_with("agy ") {
+        Some(("antigravity", "Antigravity"))
+    } else if l.contains("oh my pi") || l.contains("oh-my-pi") || l == "omp" {
+        Some(("oh-my-pi", "Oh My Pi"))
+    } else if l.contains("claude") {
+        Some(("claude-code", "Claude Code"))
+    } else if l.contains("gemini") {
+        Some(("gemini-cli", "Gemini CLI"))
+    } else if l.contains("grok") {
+        Some(("grok-build", "Grok Build"))
+    } else if l.contains("opencode") {
+        Some(("opencode", "OpenCode"))
+    } else if l.contains("openclaw") {
+        Some(("openclaw", "OpenClaw"))
+    } else if l.contains("hermes") {
+        Some(("hermes", "Hermes"))
+    } else if l.contains("minimax") || l.contains("mcode") {
+        Some(("minimax-code", "MiniMax Code"))
+    } else if l.contains("kimi") {
+        Some(("kimi-code", "Kimi Code"))
+    } else if l.contains("deepseek") {
+        Some(("deepseek-harness", "DeepSeek Harness"))
+    } else if l == "pi" || l.starts_with("pi ") {
+        Some(("pi", "Pi"))
+    } else {
+        None
+    }
+}
+
+pub fn sniff_model_from_home_config(harness_id: &str) -> Option<String> {
     let home = dirs::home_dir()?;
-    let candidate_path = match harness_id {
-        "claude-code" => home.join(".claude").join("settings.json"),
-        "codex" => home.join(".codex").join("config.toml"),
-        "gemini-cli" => home.join(".gemini").join("settings.json"),
-        "opencode" => home.join(".config").join("opencode").join("opencode.json"),
-        "hermes" => home.join(".hermes").join("config.yaml"),
-        "pi" | "oh-my-pi" => home.join(".pi").join("agent").join("models.json"),
-        "kimi-code" => home.join(".kimi").join("config.toml"),
+    let candidate_paths: Vec<PathBuf> = match harness_id {
+        "codex" => {
+            let mut v = Vec::new();
+            if let Some(ch) = env::var_os("CODEX_HOME") {
+                v.push(PathBuf::from(ch).join("config.toml"));
+            }
+            v.push(home.join(".codex").join("config.toml"));
+            v
+        }
+        "claude-code" => vec![
+            home.join(".claude").join("settings.local.json"),
+            home.join(".claude").join("settings.json"),
+        ],
+        "gemini-cli" | "antigravity" => vec![home.join(".gemini").join("settings.json")],
+        "opencode" => vec![home.join(".config").join("opencode").join("opencode.json")],
+        "hermes" => vec![home.join(".hermes").join("config.yaml")],
+        "pi" | "oh-my-pi" => vec![home.join(".pi").join("agent").join("models.json")],
+        "kimi-code" => vec![home.join(".kimi").join("config.toml")],
         _ => return None,
     };
-    let raw = fs::read_to_string(candidate_path).ok()?;
-    let re = Regex::new(r#"(?m)^\s*["']?model["']?\s*[:=]\s*["']([A-Za-z0-9._:/-]{2,64})["']"#).ok()?;
-    let cap = re.captures(&raw)?;
-    Some(cap.get(1)?.as_str().trim().to_string())
+    let re = Regex::new(
+        r#"(?m)^\s*["']?(?:model|ANTHROPIC_MODEL|OPENAI_MODEL)["']?\s*[:=]\s*["']([A-Za-z0-9._:/ -]{2,80})["']"#,
+    )
+    .ok()?;
+    for path in candidate_paths {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Some(cap) = re.captures(&raw) {
+                if let Some(m) = cap.get(1) {
+                    let s = m.as_str().trim();
+                    if !s.is_empty() {
+                        return Some(format_exact_model_display(s));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn detect_full_runtime(
@@ -249,10 +362,33 @@ pub fn detect_full_runtime(
         .unwrap_or(false);
     let proxy_override = detect_proxy_provider_from_base_urls();
 
-    let (harness_id, runner_name): (&str, &str) = if env::var_os("ANTIGRAVITY_CLI").is_some()
-        || env::var_os("AGY_SESSION_ID").is_some()
+    // Priority 1: Explicit `--harness` flag
+    // Priority 2: Innermost per-tool-call Agent session env vars (e.g. `CODEX_TOOL_CALL_ID` /
+    //             `CODEX_SESSION_ID` when `codex_bypass` runs inside an outer IDE/terminal)
+    // Priority 3: Outer IDE / Agent shell env vars (`ANTIGRAVITY_AGENT`, `OMP_ENV`, etc.)
+    let (harness_id, runner_name): (&str, &str) = if let Some(explicit_h) =
+        explicit_harness.and_then(infer_harness_from_label)
     {
-        ("antigravity", "Antigravity")
+        explicit_h
+    } else if env::var_os("CODEX_TOOL_CALL_ID").is_some()
+        || env::var_os("CODEX_SESSION_ID").is_some()
+        || env::var_os("CODEX_THREAD_ID").is_some()
+        || env::var_os("CODEX_SANDBOX").is_some()
+        || env::var_os("CODEX_VERSION").is_some()
+        || env::var_os("CODEX_ENV").is_some()
+        || env::var_os("CODEX_CI").is_some()
+    {
+        ("codex", "Codex")
+    } else if env::var_os("DEEPSEEK_HARNESS").is_some() || env::var_os("CLAUDE_BYPASS").is_some() {
+        ("deepseek-harness", "DeepSeek Harness")
+    } else if env::var_os("CLAUDECODE").is_some()
+        || env::var_os("CLAUDE_CODE_ENTRYPOINT").is_some()
+    {
+        if let Some(("deepseek-harness", _)) = proxy_override {
+            ("deepseek-harness", "Claude Code (DeepSeek)")
+        } else {
+            ("claude-code", "Claude Code")
+        }
     } else if env::var_os("OMP_ENV").is_some()
         || env::var_os("OH_MY_PI").is_some()
         || env::var_os("OMP_SESSION").is_some()
@@ -272,24 +408,16 @@ pub fn detect_full_runtime(
         ("minimax-code", "MiniMax Code")
     } else if env::var_os("KIMI_CLI").is_some() || env::var_os("KIMI_CODE").is_some() {
         ("kimi-code", "Kimi Code")
-    } else if env::var_os("DEEPSEEK_HARNESS").is_some() || env::var_os("CLAUDE_BYPASS").is_some() {
-        ("deepseek-harness", "DeepSeek Harness")
-    } else if env::var_os("CLAUDECODE").is_some()
-        || env::var_os("CLAUDE_CODE_ENTRYPOINT").is_some()
-    {
-        if let Some(("deepseek-harness", _)) = proxy_override {
-            ("deepseek-harness", "Claude Code (DeepSeek)")
-        } else {
-            ("claude-code", "Claude Code")
-        }
-    } else if env::var_os("CODEX_SANDBOX").is_some()
-        || env::var_os("CODEX_ENV").is_some()
-        || env::var_os("CODEX_CI").is_some()
-        || env::var_os("CODEX_HOME").is_some()
-    {
-        ("codex", "Codex")
     } else if env::var_os("GEMINI_CLI").is_some() {
         ("gemini-cli", "Gemini CLI")
+    } else if env::var_os("ANTIGRAVITY_CLI").is_some()
+        || env::var_os("ANTIGRAVITY_AGENT").is_some()
+        || env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some()
+        || env::var_os("AGY_SESSION_ID").is_some()
+    {
+        ("antigravity", "Antigravity")
+    } else if env::var_os("CODEX_HOME").is_some() || env::var_os("CODEX_MANAGED_BY_NPM").is_some() {
+        ("codex", "Codex")
     } else if let Some((hid, _)) = proxy_override {
         match hid {
             "deepseek-harness" => ("deepseek-harness", "DeepSeek Harness"),
@@ -346,10 +474,12 @@ pub fn detect_full_runtime(
         }
     }
 
+    let sniffed_home_model = sniff_model_from_home_config(harness_id);
+
     let model_name = explicit_model
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        .map(ToOwned::to_owned)
+        .map(|exp| refine_coarse_model_with_sniffed(exp, sniffed_home_model.as_deref()))
         .or_else(|| {
             first_non_empty_env(&[
                 "OIC_MODEL",
@@ -371,9 +501,10 @@ pub fn detect_full_runtime(
                 "LLM_MODEL",
                 "MODEL",
             ])
+            .map(|env_m| refine_coarse_model_with_sniffed(&env_m, sniffed_home_model.as_deref()))
         })
         .or_else(|| proxy_override.map(|(_, prov)| prov.to_string()))
-        .or_else(|| sniff_model_from_home_config(harness_id))
+        .or(sniffed_home_model)
         .unwrap_or_else(|| match harness_id {
             "claude-code" => "Claude".to_string(),
             "codex" => "GPT / Codex".to_string(),
@@ -784,5 +915,24 @@ mod tests {
         assert!(tmp.join(".opencode").join("plugin").join("openic-sync.mjs").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preserves_full_subversion_codename_and_refines_rounded_model_prefix() {
+        assert_eq!(format_exact_model_display("gpt-6.3-astra"), "GPT-6.3-Astra");
+        assert_eq!(format_exact_model_display("GPT-6.3-Astra"), "GPT-6.3-Astra");
+        assert_eq!(
+            refine_coarse_model_with_sniffed("GPT-6", Some("gpt-6.3-astra")),
+            "GPT-6.3-Astra"
+        );
+        assert_eq!(
+            refine_coarse_model_with_sniffed("gpt-6.3", Some("gpt-6.3-astra")),
+            "GPT-6.3-Astra"
+        );
+        // Never overwrite an unrelated explicit model with a different family
+        assert_eq!(
+            refine_coarse_model_with_sniffed("claude-opus-4-6", Some("gpt-6.3-astra")),
+            "claude-opus-4-6"
+        );
     }
 }

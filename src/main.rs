@@ -681,6 +681,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 run,
                 spice_runs,
                 power_mw,
+                model,
             } => {
                 let run_id = resolve_run_id(run)?;
                 let summary_text = read_text_arg_or_stdin(&summary)?;
@@ -696,24 +697,67 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     ));
                 }
 
+                let detected_rt = harness::detect_full_runtime(None, None, model.as_deref());
+                let auto_exact_model = model
+                    .as_deref()
+                    .map(|_| detected_rt.model_name.clone())
+                    .or_else(|| harness::sniff_model_from_home_config(&detected_rt.harness_id));
+
                 let attempt = api.push_hook(
                     &run_id,
                     stage.as_str(),
                     summary_text.trim(),
                     spice_runs,
                     power_mw,
+                    auto_exact_model.as_deref(),
                 )?;
                 if !cli.quiet {
                     eprintln!(
-                        "Synced stage '{}' for {} ({}/{} stages merged)",
+                        "Synced stage '{}' for {} ({}/{} stages merged · model={})",
                         stage.as_str(),
                         attempt.id,
                         attempt.merged_count,
-                        attempt.total_processes
+                        attempt.total_processes,
+                        attempt.model
                     );
                     if let Some(note) = harness::poll_and_sync_workspace(&api, 0) {
                         eprintln!("\n{note}");
                     }
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&attempt)?;
+                } else if cli.quiet {
+                    println!("{}", attempt.id);
+                }
+            }
+
+            RunCommands::Update {
+                run,
+                model,
+                harness: harness_arg,
+            } => {
+                let run_id = resolve_run_id(run)?;
+                let resolved_model = match model {
+                    Some(m) if !m.trim().is_empty() => {
+                        let rt = harness::detect_full_runtime(None, harness_arg.as_deref(), Some(&m));
+                        Some(rt.model_name)
+                    }
+                    _ => {
+                        let rt = harness::detect_full_runtime(None, harness_arg.as_deref(), None);
+                        harness::sniff_model_from_home_config(&rt.harness_id)
+                            .or(Some(rt.model_name))
+                    }
+                };
+                let attempt = api.update_run_metadata(
+                    &run_id,
+                    resolved_model.as_deref(),
+                    harness_arg.as_deref(),
+                )?;
+                if !cli.quiet {
+                    eprintln!(
+                        "Updated run {} metadata -> model='{}', harness='{}'",
+                        attempt.id, attempt.model, attempt.harness
+                    );
                 }
                 if cli.format == OutputFormat::Json {
                     print_json(&attempt)?;

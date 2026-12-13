@@ -390,7 +390,7 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
             let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
             check_clean(summary)?;
             let att = api
-                .push_hook(&run_id, stage, summary, None, None)
+                .push_hook(&run_id, stage, summary, None, None, None)
                 .map_err(|e| e.to_string())?;
             Ok(format!(
                 "Synced stage '{}' for {} ({}/{} merged)",

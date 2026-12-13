@@ -447,6 +447,7 @@ impl ApiClient {
         summary: &str,
         spice_runs: Option<i64>,
         power_mw: Option<f64>,
+        model: Option<&str>,
     ) -> Result<AgentAttempt, OicError> {
         #[derive(Deserialize)]
         struct Resp {
@@ -457,6 +458,9 @@ impl ApiClient {
             "stage": stage,
             "summary": summary,
         });
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["model"] = json!(m);
+        }
         if spice_runs.is_some() || power_mw.is_some() {
             payload["metrics"] = json!({
                 "spiceRuns": spice_runs.unwrap_or(0),
@@ -468,6 +472,31 @@ impl ApiClient {
             .post(self.url(&format!("/api/v1/runs/{run_id}/hooks")))
             .header("Authorization", auth)
             .json(&payload)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let r: Resp = Self::decode_response(resp)?;
+        Ok(r.attempt)
+    }
+
+    pub fn update_run_metadata(
+        &self,
+        run_id: &str,
+        model: Option<&str>,
+        harness: Option<&str>,
+    ) -> Result<AgentAttempt, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            attempt: AgentAttempt,
+        }
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .patch(self.url(&format!("/api/v1/runs/{run_id}")))
+            .header("Authorization", auth)
+            .json(&json!({
+                "model": model.unwrap_or("").trim(),
+                "harness": harness.unwrap_or("").trim(),
+            }))
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
         let r: Resp = Self::decode_response(resp)?;

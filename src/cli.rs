@@ -328,6 +328,22 @@ pub enum RunCommands {
         /// Optional estimated power consumption (mW)
         #[arg(long)]
         power_mw: Option<f64>,
+        /// Optional exact base model ID update (e.g. `GPT-6.3-Astra`)
+        #[arg(long, env = "OIC_MODEL")]
+        model: Option<String>,
+    },
+    /// Update exact base model or harness metadata on an active or completed Agent run (syncs linked report too)
+    #[command(visible_alias = "set-model")]
+    Update {
+        /// Explicit run ID (defaults to .oic/current_run.json in current or parent directories)
+        #[arg(long)]
+        run: Option<String>,
+        /// Exact non-rounded base model identifier (e.g. `GPT-6.3-Astra`, `claude-opus-4-6`)
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional harness/toolchain label update
+        #[arg(long)]
+        harness: Option<String>,
     },
     /// List Agent runs
     Ls {
