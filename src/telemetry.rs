@@ -56,7 +56,7 @@ fn detect_timezone() -> String {
     }
     #[cfg(unix)]
     {
-        if let Ok(target) = fs::read_link("/etc/localtime") {
+        if let Ok(target) = std::fs::read_link("/etc/localtime") {
             let lossy = target.to_string_lossy();
             if let Some(idx) = lossy.find("zoneinfo/") {
                 let tz = &lossy[idx + "zoneinfo/".len()..];
