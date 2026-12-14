@@ -10,17 +10,51 @@ $Arch = switch ($env:PROCESSOR_ARCHITECTURE) {
 }
 
 $Asset = "oic-windows-$Arch.exe"
-$Url = if ($Version -eq "latest") {
-    "https://github.com/$Repo/releases/latest/download/$Asset"
+$BaseUrl = if ($Version -eq "latest") {
+    "https://github.com/$Repo/releases/latest/download"
 } else {
-    "https://github.com/$Repo/releases/download/$Version/$Asset"
+    "https://github.com/$Repo/releases/download/$Version"
 }
+$Url = "$BaseUrl/$Asset"
+$SumsUrl = "$BaseUrl/SHA256SUMS"
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $Dest = Join-Path $InstallDir "oic.exe"
+$TmpBin = Join-Path $InstallDir ".oic.install.$PID.exe.tmp"
 
-Write-Host "Downloading $Url ..."
-Invoke-WebRequest -Uri $Url -OutFile $Dest
+try {
+    Write-Host "Downloading $Url ..."
+    Invoke-WebRequest -Uri $Url -OutFile $TmpBin
+
+    try {
+        $SumsText = (Invoke-WebRequest -Uri $SumsUrl -UseBasicParsing).Content
+        foreach ($line in ($SumsText -split "`n")) {
+            $parts = ($line.Trim() -split "\s+")
+            if ($parts.Length -ge 2) {
+                $file = $parts[1].TrimStart('*')
+                if ($file -eq $Asset -or $file.EndsWith("/$Asset")) {
+                    $expected = $parts[0].ToLowerInvariant()
+                    $actual = (Get-FileHash -Path $TmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($actual -ne $expected) {
+                        throw "SHA-256 verification failed for $Asset (expected $expected, got $actual)"
+                    }
+                    break
+                }
+            }
+        }
+    } catch {
+        if ($_.Exception.Message -like "SHA-256 verification failed*") { throw }
+    }
+
+    if (Test-Path $Dest) {
+        $Backup = "$Dest.old"
+        if (Test-Path $Backup) { Remove-Item -Force $Backup -ErrorAction SilentlyContinue }
+        Move-Item -Force $Dest $Backup -ErrorAction SilentlyContinue
+    }
+    Move-Item -Force $TmpBin $Dest
+} finally {
+    if (Test-Path $TmpBin) { Remove-Item -Force $TmpBin -ErrorAction SilentlyContinue }
+}
 
 Write-Host "Installed oic -> $Dest"
 Write-Host "Add $InstallDir to your user PATH if not already present, then run: oic version"

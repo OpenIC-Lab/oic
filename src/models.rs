@@ -1,5 +1,183 @@
+use ring::digest;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub const MAX_PLAN_STEPS: usize = 16;
+pub const MAX_PLAN_GOAL_LEN: usize = 120;
+pub const MAX_STEP_ID_LEN: usize = 16;
+pub const MAX_STEP_TITLE_LEN: usize = 64;
+pub const MAX_STEP_NOTE_LEN: usize = 80;
+pub const MAX_PING_NOTE_LEN: usize = 120;
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn trim_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    trimmed.chars().take(max_chars).collect()
+}
+
+/// Maps short or verbose step statuses into single-char compact codes:
+/// `w` (waiting), `r` (running), `d` (done), `b` (blocked), `x` (skipped).
+pub fn normalize_plan_step_status(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "w" | "wait" | "waiting" | "open" | "todo" | "pending" => Some("w"),
+        "r" | "run" | "running" | "solving" | "in_progress" | "in-progress" | "active" => Some("r"),
+        "d" | "done" | "verified" | "complete" | "completed" => Some("d"),
+        "b" | "blocked" | "block" => Some("b"),
+        "x" | "skip" | "skipped" | "cancel" | "cancelled" | "canceled" => Some("x"),
+        _ => None,
+    }
+}
+
+/// Maps ping liveness states into compact single-char wire codes (`r` | `b` | `x`).
+pub fn normalize_ping_state(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "r" | "run" | "running" | "solving" | "ok" | "online" => Some("r"),
+        "b" | "block" | "blocked" => Some("b"),
+        "x" | "off" | "offline" | "stop" | "stopped" | "exit" => Some("x"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactPlanStep {
+    #[serde(default)]
+    pub i: String,
+    pub t: String,
+    #[serde(default)]
+    pub st: String,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub p: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub m: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactPlan {
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub v: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub g: String,
+    pub s: Vec<CompactPlanStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunPingResponse {
+    pub ok: bool,
+    pub ts: i64,
+    pub ttl: i64,
+    pub st: String,
+    #[serde(default)]
+    pub ph: String,
+    #[serde(default)]
+    pub need_plan: bool,
+}
+
+/// Canonicalizes a `CompactPlan` identically to `openic-server`'s `store.NormalizeCompactPlan`
+/// and computes the 8-lowercase-hex-char SHA-256 prefix of its minified JSON (no HTML escaping).
+pub fn normalize_and_hash_plan(plan: &CompactPlan) -> Result<(CompactPlan, String, String), OicError> {
+    if plan.s.is_empty() {
+        return Err(OicError::General(
+            "invalid compact plan: `s` must contain at least 1 step".to_string(),
+        ));
+    }
+    if plan.s.len() > MAX_PLAN_STEPS {
+        return Err(OicError::General(format!(
+            "invalid compact plan: supports at most {MAX_PLAN_STEPS} steps"
+        )));
+    }
+
+    let ver = if plan.v == 0 { 1 } else { plan.v };
+    let mut out = CompactPlan {
+        v: ver,
+        g: trim_chars(&plan.g, MAX_PLAN_GOAL_LEN),
+        s: Vec::with_capacity(plan.s.len()),
+    };
+
+    let mut seen_ids = std::collections::HashSet::with_capacity(plan.s.len());
+    for (idx, raw) in plan.s.iter().enumerate() {
+        let title = trim_chars(&raw.t, MAX_STEP_TITLE_LEN);
+        if title.is_empty() {
+            return Err(OicError::General(format!(
+                "invalid compact plan: step {} missing non-empty title `t`",
+                idx + 1
+            )));
+        }
+        let st = normalize_plan_step_status(&raw.st).ok_or_else(|| {
+            OicError::General(format!(
+                "invalid compact plan: step {} has unsupported status '{}' (expected w|r|d|b|x)",
+                idx + 1,
+                raw.st
+            ))
+        })?;
+        let mut sid = trim_chars(&raw.i, MAX_STEP_ID_LEN);
+        if sid.is_empty() {
+            sid = format!("p{}", idx + 1);
+        }
+        let base_id = sid.clone();
+        let mut suffix = 2usize;
+        while seen_ids.contains(&sid.to_lowercase()) {
+            sid = trim_chars(&format!("{base_id}_{suffix}"), MAX_STEP_ID_LEN);
+            suffix += 1;
+        }
+        seen_ids.insert(sid.to_lowercase());
+
+        let mut prog = raw.p.min(100);
+        match st {
+            "w" | "d" | "x" => prog = 0,
+            "r" | "b" => {
+                if prog >= 100 {
+                    prog = 99;
+                }
+            }
+            _ => {}
+        }
+
+        out.s.push(CompactPlanStep {
+            i: sid,
+            t: title,
+            st: st.to_string(),
+            p: prog,
+            m: trim_chars(&raw.m, MAX_STEP_NOTE_LEN),
+        });
+    }
+
+    let canonical = serde_json::to_string(&out)
+        .map_err(|e| OicError::General(format!("serialize compact plan: {e}")))?;
+    let sum = digest::digest(&digest::SHA256, canonical.as_bytes());
+    let mut hash = String::with_capacity(8);
+    for b in &sum.as_ref()[..4] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash, "{b:02x}");
+    }
+    Ok((out, canonical, hash))
+}
+
+pub fn scan_compact_plan_redaction(plan: &CompactPlan) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    if !plan.g.trim().is_empty() {
+        violations.extend(crate::redact::scan_text("plan.g", &plan.g));
+    }
+    for (idx, step) in plan.s.iter().enumerate() {
+        if !step.t.trim().is_empty() {
+            violations.extend(crate::redact::scan_text(&format!("plan.s[{idx}].t"), &step.t));
+        }
+        if !step.m.trim().is_empty() {
+            violations.extend(crate::redact::scan_text(&format!("plan.s[{idx}].m"), &step.m));
+        }
+    }
+    violations
+}
 
 /// Deterministic Unix exit codes for non-interactive Agent automation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +385,18 @@ pub struct AgentAttempt {
     #[serde(default)]
     pub recent_logs: Vec<String>,
     pub started_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub last_ping_at: i64,
+    #[serde(default)]
+    pub is_online: bool,
+    #[serde(default)]
+    pub status_note: String,
+    #[serde(default)]
+    pub plan_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<CompactPlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,6 +550,8 @@ pub struct PlanContributorShare {
     #[serde(default)]
     pub shares_count: i32,
     pub contribution_pct: f64,
+    #[serde(default)]
+    pub is_online: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -500,4 +692,77 @@ pub struct TeamSquadInfo {
     pub created_at: i64,
     #[serde(default)]
     pub plan: Option<PaperSquadPlan>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_and_hashes_compact_plan_without_html_escaping() {
+        let raw = CompactPlan {
+            v: 0,
+            g: "  Vref < 10ppm/C & low Iq  ".to_string(),
+            s: vec![
+                CompactPlanStep {
+                    i: "".to_string(),
+                    t: "Topology & bias budget".to_string(),
+                    st: "done".to_string(),
+                    p: 100,
+                    m: "".to_string(),
+                },
+                CompactPlanStep {
+                    i: "p1".to_string(), // collides with auto-generated p1 -> p1_2
+                    t: "Core sizing & stability".to_string(),
+                    st: "running".to_string(),
+                    p: 60,
+                    m: "PM=64deg".to_string(),
+                },
+                CompactPlanStep {
+                    i: "p3".to_string(),
+                    t: "PVT sweep".to_string(),
+                    st: "waiting".to_string(),
+                    p: 50, // omitted for waiting
+                    m: "".to_string(),
+                },
+            ],
+        };
+
+        let (norm, canonical, hash) =
+            normalize_and_hash_plan(&raw).expect("plan normalization should succeed");
+        assert_eq!(norm.v, 1);
+        assert_eq!(norm.g, "Vref < 10ppm/C & low Iq");
+        assert_eq!(norm.s[0].i, "p1");
+        assert_eq!(norm.s[0].st, "d");
+        assert_eq!(norm.s[0].p, 0);
+        assert_eq!(norm.s[1].i, "p1_2");
+        assert_eq!(norm.s[1].st, "r");
+        assert_eq!(norm.s[1].p, 60);
+        assert_eq!(norm.s[2].st, "w");
+        assert_eq!(norm.s[2].p, 0);
+
+        // Must preserve raw `<` and `&` (matching Go's SetEscapeHTML(false))
+        assert!(canonical.contains("Vref < 10ppm/C & low Iq"));
+        assert!(!canonical.contains("\\u003c"));
+        assert!(!canonical.contains("\\u0026"));
+        assert_eq!(hash.len(), 8);
+        assert!(hash.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+    }
+
+    #[test]
+    fn redaction_scans_compact_plan_fields() {
+        let dirty = CompactPlan {
+            v: 1,
+            g: "Reproduce bandgap".to_string(),
+            s: vec![CompactPlanStep {
+                i: "p1".to_string(),
+                t: "Load /Users/alice/tsmc28_model.scs".to_string(),
+                st: "r".to_string(),
+                p: 20,
+                m: "".to_string(),
+            }],
+        };
+        let violations = scan_compact_plan_redaction(&dirty);
+        assert!(!violations.is_empty(), "expected host path redaction violation");
+    }
 }

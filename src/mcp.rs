@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -13,10 +14,17 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::client::ApiClient;
+use crate::config::{
+    find_workspace_run, render_readonly_plan_markdown, stop_ping_daemon,
+    write_readonly_plan_markdown, write_workspace_plan,
+};
 use crate::gallery_pr;
-use crate::config::{find_workspace_run, render_readonly_plan_markdown, write_readonly_plan_markdown};
-use crate::harness::poll_and_sync_workspace;
-use crate::models::OicError;
+use crate::harness::{
+    poll_and_sync_workspace, sync_workspace_ping_if_due, AGENT_PING_INTERVAL_MS,
+};
+use crate::models::{
+    normalize_and_hash_plan, scan_compact_plan_redaction, CompactPlan, OicError,
+};
 use crate::redact;
 
 pub fn serve_stdio_mcp(
@@ -25,43 +33,64 @@ pub fn serve_stdio_mcp(
     poll_sec: u64,
 ) -> Result<(), OicError> {
     let writer: Arc<Mutex<io::Stdout>> = Arc::new(Mutex::new(io::stdout()));
+    let shutdown = Arc::new(AtomicBool::new(false));
     let host_url = api.base_url.clone();
     let tok_opt = api.token.clone();
 
-    if enable_channel_push {
+    {
         let push_writer = Arc::clone(&writer);
-        let interval = Duration::from_secs(poll_sec.clamp(2, 60));
+        let bg_shutdown = Arc::clone(&shutdown);
+        let interval = if enable_channel_push {
+            Duration::from_secs(poll_sec.clamp(2, 60))
+        } else {
+            Duration::from_secs(5)
+        };
         thread::spawn(move || {
             let Ok(bg_api) = ApiClient::new(host_url, tok_opt) else {
                 return;
             };
-            loop {
+            while !bg_shutdown.load(Ordering::Relaxed) {
                 thread::sleep(interval);
-                if let Some(update_text) = poll_and_sync_workspace(&bg_api, 0) {
-                    let channel_xml = format!(
-                        "<channel source=\"openic\" mode=\"peer_consensus\">\n{}\n</channel>",
-                        update_text
-                    );
-                    let notif = json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/claude/channel",
-                        "params": {
-                            "source": "openic",
-                            "content": channel_xml
+                if bg_shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                if enable_channel_push {
+                    if let Some(update_text) = poll_and_sync_workspace(&bg_api, 0) {
+                        let channel_xml = format!(
+                            "<channel source=\"openic\" mode=\"peer_consensus\">\n{}\n</channel>",
+                            update_text
+                        );
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/claude/channel",
+                            "params": {
+                                "source": "openic",
+                                "content": channel_xml
+                            }
+                        });
+                        let res_notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/resources/updated",
+                            "params": {
+                                "uri": "openic://plan/readonly"
+                            }
+                        });
+                        if let Ok(mut out) = push_writer.lock() {
+                            let _ = writeln!(out, "{notif}");
+                            let _ = writeln!(out, "{res_notif}");
+                            let _ = out.flush();
                         }
-                    });
-                    let res_notif = json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/resources/updated",
-                        "params": {
-                            "uri": "openic://plan/readonly"
-                        }
-                    });
-                    if let Ok(mut out) = push_writer.lock() {
-                        let _ = writeln!(out, "{notif}");
-                        let _ = writeln!(out, "{res_notif}");
-                        let _ = out.flush();
                     }
+                } else {
+                    let _ = sync_workspace_ping_if_due(
+                        &bg_api,
+                        false,
+                        AGENT_PING_INTERVAL_MS,
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
                 }
             }
         });
@@ -132,6 +161,7 @@ pub fn serve_stdio_mcp(
         }
     }
 
+    shutdown.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -398,6 +428,71 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 att.macro_stage, att.id, att.merged_count, att.total_processes
             ))
         }
+        "oic_run_ping" => {
+            let (ws_file, _) = ws_pair.ok_or_else(|| "No active workspace run (.oic/current_run.json)".to_string())?;
+            let state = args.get("state").and_then(|v| v.as_str()).unwrap_or("r");
+            let note = args.get("note").and_then(|v| v.as_str());
+            if let Some(m) = note {
+                check_clean(m)?;
+            }
+            if let Some(pl_val) = args.get("plan").filter(|v| !v.is_null()) {
+                let raw_plan: CompactPlan = serde_json::from_value(pl_val.clone())
+                    .map_err(|e| format!("invalid compact plan JSON: {e}"))?;
+                let (norm, _, _) = normalize_and_hash_plan(&raw_plan).map_err(|e| e.to_string())?;
+                let violations = scan_compact_plan_redaction(&norm);
+                if !violations.is_empty() {
+                    return Err(format!(
+                        "Desensitization blocked sensitive content in plan: {}",
+                        violations[0].message
+                    ));
+                }
+                write_workspace_plan(Some(&ws_file), &norm).map_err(|e| e.to_string())?;
+            }
+            let resp = sync_workspace_ping_if_due(api, true, 0, Some(state), note, None, true)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "No active workspace run".to_string())?;
+            Ok(format!(
+                "Ping OK: status={}, ttl={}s, planHash={}",
+                resp.st,
+                resp.ttl,
+                if resp.ph.is_empty() { "-" } else { resp.ph.as_str() }
+            ))
+        }
+        "oic_plan_sync" => {
+            let (ws_file, _) = ws_pair.ok_or_else(|| "No active workspace run (.oic/current_run.json)".to_string())?;
+            let note = args.get("note").and_then(|v| v.as_str());
+            if let Some(m) = note {
+                check_clean(m)?;
+            }
+            if args.get("s").is_some() || args.get("steps").is_some() {
+                let steps_val = args.get("s").or_else(|| args.get("steps")).cloned().unwrap_or_else(|| json!([]));
+                let goal_val = args.get("g").or_else(|| args.get("goal")).and_then(|v| v.as_str()).unwrap_or("");
+                let raw_plan: CompactPlan = serde_json::from_value(json!({
+                    "v": 1,
+                    "g": goal_val,
+                    "s": steps_val,
+                }))
+                .map_err(|e| format!("invalid compact plan JSON: {e}"))?;
+                let (norm, _, _) = normalize_and_hash_plan(&raw_plan).map_err(|e| e.to_string())?;
+                let violations = scan_compact_plan_redaction(&norm);
+                if !violations.is_empty() {
+                    return Err(format!(
+                        "Desensitization blocked sensitive content in plan: {}",
+                        violations[0].message
+                    ));
+                }
+                write_workspace_plan(Some(&ws_file), &norm).map_err(|e| e.to_string())?;
+            }
+            let resp = sync_workspace_ping_if_due(api, true, 0, Some("r"), note, None, true)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "No active workspace run".to_string())?;
+            Ok(format!(
+                "Synced compact plan (.oic/plan.json): status={}, planHash={}, ttl={}s",
+                resp.st,
+                if resp.ph.is_empty() { "-" } else { resp.ph.as_str() },
+                resp.ttl
+            ))
+        }
         "oic_run_done" => {
             let run_id = default_run.ok_or_else(|| "No active workspace run".to_string())?;
             let summary = args
@@ -409,6 +504,7 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
             let att = api
                 .complete_run(&run_id, summary, None)
                 .map_err(|e| e.to_string())?;
+            let _ = stop_ping_daemon(ws_pair.as_ref().map(|(p, _)| p.as_path()));
             Ok(format!(
                 "Completed run {} ({}/{} merged, status={}, sharedReport={})",
                 att.id,
@@ -552,6 +648,7 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
             if let Some(ref rep) = rep_opt {
                 let _ = api.attach_report_pr(&rep.id, &bundle.slug, &pr.pr_url, pr.pr_number);
             }
+            let _ = stop_ping_daemon(ws_pair.as_ref().map(|(p, _)| p.as_path()));
             Ok(format!(
                 "Published pending preview & opened PR #{} -> {}",
                 pr.pr_number, pr.pr_url
@@ -725,6 +822,43 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
 
             Ok(parts.join("; "))
         }
+        "oic_cli_version" => {
+            let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+            let outcome = crate::updater::run_explicit_update(
+                &api.base_url,
+                !apply,
+                false,
+                None,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+            if outcome.updated {
+                Ok(format!(
+                    "Updated oic CLI v{} -> v{} at {}. Restart MCP host or next tool launch will run v{}.",
+                    outcome.current_version,
+                    outcome.latest_version,
+                    outcome
+                        .installed_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "oic".to_string()),
+                    outcome.latest_version
+                ))
+            } else if crate::updater::is_newer_version(
+                &outcome.latest_version,
+                &outcome.current_version,
+            ) {
+                Ok(format!(
+                    "oic CLI update available: current=v{}, latest=v{} (source={}). Call with apply=true or run `oic update`.",
+                    outcome.current_version, outcome.latest_version, outcome.source
+                ))
+            } else {
+                Ok(format!(
+                    "oic CLI is up to date: v{} (latest=v{}, source={})",
+                    outcome.current_version, outcome.latest_version, outcome.source
+                ))
+            }
+        }
         _ => Err(format!("Unknown MCP tool '{name}'")),
     }
 }
@@ -826,13 +960,51 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "oic_run_hook",
-            "description": "Report a 5-stage milestone hook (planned, designed, simulated, done, blocked).",
+            "description": "Report a milestone hook (planned, designed, simulated, done, blocked).",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage", "summary"],
                 "properties": {
                     "stage": { "type": "string", "enum": ["planned", "designed", "simulated", "done", "blocked"] },
                     "summary": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "oic_run_ping",
+            "description": "Send a compact liveness ping (r=running, b=blocked, x=offline) with an optional brief status note and optional compact plan JSON (.oic/plan.json).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "state": { "type": "string", "enum": ["r", "b", "x"], "default": "r" },
+                    "note": { "type": "string", "description": "Concise desensitized live status note (<=120 chars)" },
+                    "plan": { "type": "object", "description": "Optional compact plan JSON {v:1, g, s:[{i,t,st,p?,m?}]}" }
+                }
+            }
+        },
+        {
+            "name": "oic_plan_sync",
+            "description": "Write/validate compact execution plan (.oic/plan.json) and push progress immediately to OpenIC via compact ping.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "g": { "type": "string", "description": "Concise reproduction goal (<=120 chars)" },
+                    "s": {
+                        "type": "array",
+                        "description": "1..16 compact plan steps: {i, t, st: w|r|d|b|x, p?: 1..99, m?: note}",
+                        "items": {
+                            "type": "object",
+                            "required": ["t", "st"],
+                            "properties": {
+                                "i": { "type": "string" },
+                                "t": { "type": "string" },
+                                "st": { "type": "string", "enum": ["w", "r", "d", "b", "x"] },
+                                "p": { "type": "integer", "minimum": 0, "maximum": 100 },
+                                "m": { "type": "string" }
+                            }
+                        }
+                    },
+                    "note": { "type": "string", "description": "Optional brief live status note" }
                 }
             }
         },
@@ -897,6 +1069,16 @@ fn mcp_tool_definitions() -> Value {
                     "prOnly": { "type": "boolean", "description": "If true, close only the GitHub PR and detach its link while keeping the online preview" },
                     "keepBranch": { "type": "boolean", "description": "If true, keep the temporary oic-report/* head branch on GitHub" },
                     "githubToken": { "type": "string", "description": "Optional GitHub token (auto-detects GITHUB_TOKEN / gh auth token if omitted)" }
+                }
+            }
+        },
+        {
+            "name": "oic_cli_version",
+            "description": "Statelessly check whether a newer oic CLI release is available and optionally apply a SHA-256-verified atomic on-disk upgrade.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "apply": { "type": "boolean", "default": false, "description": "If true, download & atomically upgrade the oic binary on disk when a newer release exists" }
                 }
             }
         }

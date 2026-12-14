@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{OicError, PaperSquadPlan};
+use crate::models::{CompactPlan, OicError, PaperSquadPlan};
 
 const DEFAULT_HOST: &str = "http://localhost:8080";
 
@@ -67,6 +67,10 @@ pub struct WorkspaceRunState {
     pub last_plan_rev: i32,
     #[serde(default)]
     pub last_poll_epoch_ms: i64,
+    #[serde(default)]
+    pub last_ping_epoch_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_plan_hash: String,
 }
 
 pub fn config_file_path() -> Result<PathBuf, OicError> {
@@ -320,4 +324,171 @@ pub fn write_readonly_plan_markdown(
     fs::write(&target, md)
         .map_err(|e| OicError::General(format!("cannot write {}: {e}", target.display())))?;
     Ok(target)
+}
+
+pub fn oic_dir_for_workspace(oic_dir_or_run_file: Option<&Path>) -> Result<PathBuf, OicError> {
+    match oic_dir_or_run_file {
+        Some(p) if p.is_dir() => Ok(p.to_path_buf()),
+        Some(p) => Ok(p
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".oic"))),
+        None => Ok(env::current_dir()
+            .map_err(|e| OicError::General(format!("cannot read current dir: {e}")))?
+            .join(".oic")),
+    }
+}
+
+pub fn workspace_plan_file_path(oic_dir_or_run_file: Option<&Path>) -> Result<PathBuf, OicError> {
+    Ok(oic_dir_for_workspace(oic_dir_or_run_file)?.join("plan.json"))
+}
+
+pub fn load_workspace_plan(
+    oic_dir_or_run_file: Option<&Path>,
+    explicit_path: Option<&Path>,
+) -> Result<Option<(PathBuf, CompactPlan)>, OicError> {
+    let path = match explicit_path {
+        Some(p) => p.to_path_buf(),
+        None => workspace_plan_file_path(oic_dir_or_run_file)?,
+    };
+    if !path.is_file() {
+        if explicit_path.is_some() {
+            return Err(OicError::General(format!(
+                "plan file not found: {}",
+                path.display()
+            )));
+        }
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| OicError::General(format!("cannot read {}: {e}", path.display())))?;
+    let clean = raw.trim_start_matches('\u{feff}');
+    let plan: CompactPlan = serde_json::from_str(clean)
+        .map_err(|e| OicError::General(format!("invalid plan JSON in {}: {e}", path.display())))?;
+    Ok(Some((path, plan)))
+}
+
+pub fn write_workspace_plan(
+    oic_dir_or_run_file: Option<&Path>,
+    plan: &CompactPlan,
+) -> Result<PathBuf, OicError> {
+    let dir = oic_dir_for_workspace(oic_dir_or_run_file)?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| OicError::General(format!("cannot create {}: {e}", dir.display())))?;
+    let target = dir.join("plan.json");
+    let raw = serde_json::to_string_pretty(plan)
+        .map_err(|e| OicError::General(format!("serialize plan JSON: {e}")))?;
+    fs::write(&target, format!("{raw}\n"))
+        .map_err(|e| OicError::General(format!("cannot write {}: {e}", target.display())))?;
+    Ok(target)
+}
+
+pub fn ping_pid_file_path(oic_dir_or_run_file: Option<&Path>) -> Result<PathBuf, OicError> {
+    Ok(oic_dir_for_workspace(oic_dir_or_run_file)?.join("ping.pid"))
+}
+
+pub fn write_ping_pid(oic_dir_or_run_file: Option<&Path>, pid: u32) -> Result<PathBuf, OicError> {
+    let dir = oic_dir_for_workspace(oic_dir_or_run_file)?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| OicError::General(format!("cannot create {}: {e}", dir.display())))?;
+    let target = dir.join("ping.pid");
+    fs::write(&target, format!("{pid}\n"))
+        .map_err(|e| OicError::General(format!("cannot write {}: {e}", target.display())))?;
+    Ok(target)
+}
+
+pub fn clear_ping_pid_if_matches(oic_dir_or_run_file: Option<&Path>, pid: u32) {
+    if let Ok(path) = ping_pid_file_path(oic_dir_or_run_file) {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if raw.trim().parse::<u32>().ok() == Some(pid) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Stops any background `oic run ping --daemon` process tracked in `.oic/ping.pid`
+/// and cleans up the pid file. Returns the terminated PID if one was active.
+pub fn stop_ping_daemon(oic_dir_or_run_file: Option<&Path>) -> Option<u32> {
+    let path = ping_pid_file_path(oic_dir_or_run_file).ok()?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let pid = raw.trim().parse::<u32>().ok()?;
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    Some(pid)
+}
+
+/// Returns the latest modification timestamp (epoch seconds) across workspace root entries
+/// and `.oic/plan.json` (skipping `.oic/current_run.json` & `.oic/ping.pid` which the ping
+/// daemon itself updates) so `--idle-exit` can detect genuine Agent work vs. a zombie watcher.
+pub fn latest_workspace_activity_secs(ws_file: Option<&Path>) -> u64 {
+    let oic_dir = match oic_dir_for_workspace(ws_file) {
+        Ok(d) => d,
+        Err(_) => return 0,
+    };
+    let workspace_root = oic_dir.parent().unwrap_or_else(|| Path::new("."));
+    let mut latest: u64 = 0;
+
+    let mut check_meta = |p: &Path| {
+        if let Ok(meta) = fs::metadata(p) {
+            if let Ok(mod_time) = meta.modified() {
+                if let Ok(dur) = mod_time.duration_since(std::time::UNIX_EPOCH) {
+                    latest = latest.max(dur.as_secs());
+                }
+            }
+        }
+    };
+
+    check_meta(&oic_dir.join("plan.json"));
+    if let Ok(entries) = fs::read_dir(workspace_root) {
+        for entry in entries.flatten().take(128) {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                if matches!(name, ".oic" | ".git" | "node_modules" | "target") {
+                    continue;
+                }
+            }
+            check_meta(&path);
+        }
+    }
+    latest
 }

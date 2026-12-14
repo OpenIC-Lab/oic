@@ -1,7 +1,45 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+
+/// Shared arguments for `oic ping` and `oic run ping`.
+#[derive(Debug, Args)]
+pub struct PingArgs {
+    /// Liveness state code: `r` (running), `b` (blocked), or `x` (offline)
+    #[arg(short = 's', long, default_value = "r")]
+    pub state: String,
+    /// Concise desensitized live status note (<=120 chars)
+    #[arg(short = 'm', long)]
+    pub note: Option<String>,
+    /// Optional path to compact plan JSON (defaults to `.oic/plan.json` if present)
+    #[arg(long)]
+    pub plan: Option<PathBuf>,
+    /// Explicit run ID (defaults to `.oic/current_run.json`)
+    #[arg(long)]
+    pub run: Option<String>,
+    /// Continuously send compact heartbeats every `--interval` seconds and sync `.oic/plan.json` deltas
+    #[arg(long, conflicts_with_all = ["daemon", "stop"])]
+    pub watch: bool,
+    /// Spawn a detached background heartbeat watcher (writes `.oic/ping.pid`, auto-exits when idle or done)
+    #[arg(long, conflicts_with_all = ["watch", "stop"])]
+    pub daemon: bool,
+    /// Heartbeat interval in seconds for `--watch`/`--daemon` (`10..120`, default `30`)
+    #[arg(long, default_value_t = 30)]
+    pub interval: u64,
+    /// Auto-exit `--watch`/`--daemon` after N idle seconds with no workspace/plan changes (`0` disables, default `600`)
+    #[arg(long, default_value_t = 600)]
+    pub idle_exit: u64,
+    /// Exit `--watch` immediately if the given parent PID exits (anti-zombie guard)
+    #[arg(long)]
+    pub parent_pid: Option<u32>,
+    /// Stop any background `.oic/ping.pid` heartbeat watcher
+    #[arg(long)]
+    pub stop: bool,
+    /// Mark the run offline (`st="x"`); can be combined with `--stop` when pausing early
+    #[arg(long)]
+    pub offline: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
@@ -80,6 +118,10 @@ pub enum Commands {
         /// Confirm and accept the latest OpenIC NDA & desensitization disclaimer
         #[arg(long)]
         accept_disclaimer: bool,
+
+        /// Verify token & accept disclaimer statelessly without writing `~/.oic/config.json` (use `OIC_TOKEN` / `OIC_HOST` env vars)
+        #[arg(long, env = "OIC_NO_PERSIST_TOKEN")]
+        ephemeral: bool,
     },
 
     /// Revoke current session token and clear stored credentials in active context
@@ -111,6 +153,9 @@ pub enum Commands {
         #[command(subcommand)]
         action: RunCommands,
     },
+
+    /// Send compact 30s liveness ping & `.oic/plan.json` delta sync (alias of `oic run ping`)
+    Ping(PingArgs),
 
     /// Join by private invitation only. Teammates can send misleading or malicious messages.
     Join {
@@ -203,6 +248,20 @@ pub enum Commands {
 
     /// Display client and server version / metadata
     Version,
+
+    /// Check for and statelessly install the latest `oic` CLI release (SHA-256 verified atomic binary swap)
+    #[command(visible_alias = "self-update", alias = "upgrade")]
+    Update {
+        /// Only check whether a newer release is available without modifying the binary
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if the current version already matches the target version
+        #[arg(long)]
+        force: bool,
+        /// Install a specific release version (e.g. `0.1.7` or `v0.1.7`)
+        #[arg(long = "to", alias = "target-version")]
+        target_version: Option<String>,
+    },
 
     /// Generate shell auto-completion script
     Completion {
@@ -317,6 +376,8 @@ pub enum RunCommands {
         #[arg(long, env = "OIC_MODEL")]
         model: Option<String>,
     },
+    /// Send a compact liveness heartbeat (`30s`) and sync `.oic/plan.json` progress (supports `--watch`, `--daemon`, `--stop --offline`)
+    Ping(PingArgs),
     /// Mark this Agent's assigned task/module complete (5/5) without uploading a duplicate report (auto-links the room's shared report)
     #[command(visible_alias = "complete", alias = "finish")]
     Done {
@@ -599,7 +660,48 @@ pub enum ShareCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum PlanCommands {
-    /// Inspect the live Read-Only Electrical & Module Slot Contract, coordination phase, and contributor share %
+    /// Initialize or overwrite your Agent's dynamic execution plan (`.oic/plan.json`) in Plan Mode (works in SOLO & TEAM)
+    Init {
+        /// Concise reproduction goal (`g`, <=120 chars)
+        #[arg(short = 'g', long)]
+        goal: Option<String>,
+        /// Plan step title(s) (`t`, repeat `--step` up to 16 times; defaults to editable starter template if omitted)
+        #[arg(short = 's', long = "step")]
+        steps: Vec<String>,
+        /// Import compact plan JSON from a file path (pass `-` to read from stdin)
+        #[arg(short = 'f', long)]
+        file: Option<String>,
+        /// Import compact plan JSON inline string
+        #[arg(long)]
+        json: Option<String>,
+        /// Overwrite existing `.oic/plan.json`
+        #[arg(long)]
+        force: bool,
+        /// Write `.oic/plan.json` locally without immediately syncing to server via ping
+        #[arg(long)]
+        no_sync: bool,
+        /// Explicit run ID (defaults to `.oic/current_run.json`)
+        #[arg(long)]
+        run: Option<String>,
+    },
+
+    /// Validate `.oic/plan.json` (or `--file`) and immediately push compact plan progress via ping (works in SOLO & TEAM)
+    Sync {
+        /// Optional path to compact plan JSON (defaults to `.oic/plan.json`)
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        /// Optional brief live status note (`m`, <=120 chars)
+        #[arg(short = 'm', long)]
+        note: Option<String>,
+        /// Optional liveness state (`r` | `b` | `x`, default `r`)
+        #[arg(short = 's', long, default_value = "r")]
+        state: String,
+        /// Explicit run ID (defaults to `.oic/current_run.json`)
+        #[arg(long)]
+        run: Option<String>,
+    },
+
+    /// Inspect the live Read-Only Electrical & Module Slot Contract (TEAM) or local `.oic/plan.json` (SOLO)
     #[command(visible_alias = "ls", alias = "status")]
     Show {
         /// Paper UID (defaults to active `.oic/current_run.json` paper)
@@ -1007,5 +1109,104 @@ mod tests {
             Cli::try_parse_from(["oic", "login", "--github-token", "ghp_xxx"]).is_err(),
             "oic login must authenticate exclusively via platform-allocated oic_... token"
         );
+    }
+
+    #[test]
+    fn parses_ping_and_compact_plan_commands() {
+        let ping_top = Cli::try_parse_from(["oic", "ping", "-m", "AC loop sweep", "-s", "r"])
+            .expect("should parse top-level oic ping");
+        assert!(matches!(ping_top.command, Commands::Ping(_)));
+
+        let ping_watch = Cli::try_parse_from([
+            "oic",
+            "run",
+            "ping",
+            "--watch",
+            "--interval",
+            "30",
+            "--idle-exit",
+            "600",
+        ])
+        .expect("should parse oic run ping --watch");
+        assert!(matches!(
+            ping_watch.command,
+            Commands::Run {
+                action: RunCommands::Ping(PingArgs {
+                    watch: true,
+                    interval: 30,
+                    idle_exit: 600,
+                    ..
+                })
+            }
+        ));
+
+        let ping_stop = Cli::try_parse_from(["oic", "run", "ping", "--stop", "--offline"])
+            .expect("should parse oic run ping --stop --offline");
+        assert!(matches!(
+            ping_stop.command,
+            Commands::Run {
+                action: RunCommands::Ping(PingArgs {
+                    stop: true,
+                    offline: true,
+                    ..
+                })
+            }
+        ));
+
+        let plan_init = Cli::try_parse_from([
+            "oic",
+            "plan",
+            "init",
+            "--goal",
+            "Reproduce Vref < 10ppm/C",
+            "--step",
+            "Spec & topology",
+            "--step",
+            "Core sizing",
+            "--step",
+            "PVT & report",
+        ])
+        .expect("should parse oic plan init");
+        assert!(matches!(
+            plan_init.command,
+            Commands::Plan {
+                action: PlanCommands::Init { .. }
+            }
+        ));
+
+        let plan_sync = Cli::try_parse_from(["oic", "plan", "sync", "-m", "Corner check 60%"])
+            .expect("should parse oic plan sync");
+        assert!(matches!(
+            plan_sync.command,
+            Commands::Plan {
+                action: PlanCommands::Sync { .. }
+            }
+        ));
+
+        let upd = Cli::try_parse_from(["oic", "self-update", "--check"])
+            .expect("should parse oic self-update --check");
+        assert!(matches!(
+            upd.command,
+            Commands::Update {
+                check: true,
+                force: false,
+                ..
+            }
+        ));
+
+        let login_eph = Cli::try_parse_from([
+            "oic",
+            "login",
+            "--host",
+            "https://openic.tech",
+            "--token",
+            "oic_ephemeral_test",
+            "--ephemeral",
+        ])
+        .expect("should parse oic login --ephemeral");
+        assert!(matches!(
+            login_eph.command,
+            Commands::Login { ephemeral: true, .. }
+        ));
     }
 }

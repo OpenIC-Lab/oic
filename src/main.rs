@@ -9,26 +9,34 @@ mod models;
 mod output;
 mod redact;
 mod telemetry;
+mod updater;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
-use std::process;
+use std::process::{self, Command, Stdio};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{CommandFactory, Parser};
 
 use crate::cli::{
     AgentCommands, Cli, Commands, ContextCommands, LegalCommands, OutputFormat, PaperCommands,
-    PlanCommands, ReportCommands, RunCommands, ShareCommands, TeamCommands,
+    PingArgs, PlanCommands, ReportCommands, RunCommands, ShareCommands, TeamCommands,
 };
 use crate::client::ApiClient;
 use crate::config::{
-    find_workspace_run, load_config, render_readonly_plan_markdown, resolve_endpoint_and_token,
-    save_config, save_workspace_run_at, write_readonly_plan_markdown, write_workspace_run,
-    ContextEntry, WorkspaceRunState,
+    clear_ping_pid_if_matches, find_workspace_run, is_process_alive,
+    latest_workspace_activity_secs, load_config, load_workspace_plan,
+    render_readonly_plan_markdown, resolve_endpoint_and_token, save_config, save_workspace_run_at,
+    stop_ping_daemon, write_ping_pid, write_readonly_plan_markdown, write_workspace_plan,
+    write_workspace_run, ContextEntry, WorkspaceRunState,
 };
-use crate::models::{AgentChannelMessage, ExitCode, OicError, Violation};
+use crate::models::{
+    normalize_and_hash_plan, normalize_ping_state, scan_compact_plan_redaction,
+    AgentChannelMessage, CompactPlan, CompactPlanStep, ExitCode, OicError, Violation,
+};
 use crate::output::{emit_violations_stderr, print_json, print_table};
 
 fn main() {
@@ -220,6 +228,8 @@ fn start_run_and_init_workspace(
             last_inbox_seq: 0,
             last_plan_rev: initial_plan_rev,
             last_poll_epoch_ms: 0,
+            last_ping_epoch_ms: 0,
+            last_plan_hash: String::new(),
         })?;
 
         if let Some(ref plan) = synced_plan {
@@ -378,6 +388,29 @@ fn resolve_run_id(explicit: Option<String>) -> Result<String, OicError> {
     ))
 }
 
+fn needs_preflight_auto_update(cmd: &Commands) -> bool {
+    matches!(
+        cmd,
+        Commands::Solo { .. }
+            | Commands::Fork { .. }
+            | Commands::Join { .. }
+            | Commands::Mcp { .. }
+            | Commands::Login { .. }
+            | Commands::Run {
+                action: RunCommands::Start { .. }
+            }
+            | Commands::Team {
+                action: TeamCommands::Create { .. } | TeamCommands::Resolve { .. }
+            }
+            | Commands::Paper {
+                action: PaperCommands::Prompt { .. }
+            }
+            | Commands::Agent {
+                action: AgentCommands::Setup { .. }
+            }
+    )
+}
+
 fn execute(cli: Cli) -> Result<(), OicError> {
     if let Commands::Completion { shell } = cli.command {
         let mut cmd = Cli::command();
@@ -392,6 +425,13 @@ fn execute(cli: Cli) -> Result<(), OicError> {
         cli.host.as_deref(),
         cli.token.as_deref(),
     );
+
+    // Stateless pre-flight auto-update: guarantees task claiming, agent setup, and `oic mcp`
+    // always execute on the latest release (via atomic binary swap + transparent `exec()`).
+    if needs_preflight_auto_update(&cli.command) {
+        updater::ensure_latest_and_reexec_if_needed(&host, cli.quiet)?;
+    }
+
     let api = ApiClient::new(host.clone(), token)?;
 
     match cli.command {
@@ -399,12 +439,15 @@ fn execute(cli: Cli) -> Result<(), OicError> {
 
         Commands::Version => {
             let meta = api.get_meta().ok();
+            let remote_ver = updater::fetch_remote_version_info(&host, false);
             if meta.is_some() {
                 api.emit_cli_event("oic_version", "/cli/version", Some(env!("CARGO_PKG_VERSION")));
             }
             if cli.format == OutputFormat::Json {
                 print_json(&serde_json::json!({
                     "clientVersion": env!("CARGO_PKG_VERSION"),
+                    "latestVersion": remote_ver.as_ref().map(|r| r.latest.as_str()),
+                    "minVersion": remote_ver.as_ref().filter(|r| !r.min.is_empty()).map(|r| r.min.as_str()),
                     "context": ctx_name,
                     "host": host,
                     "serverMeta": meta,
@@ -413,6 +456,14 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 println!("{}", env!("CARGO_PKG_VERSION"));
             } else {
                 println!("Client:  oic {}", env!("CARGO_PKG_VERSION"));
+                if let Some(ref rv) = remote_ver {
+                    let note = if updater::is_newer_version(&rv.latest, env!("CARGO_PKG_VERSION")) {
+                        " (update available -> run `oic update`)"
+                    } else {
+                        " (up to date)"
+                    };
+                    println!("Latest:  oic {}{}", rv.latest, note);
+                }
                 println!("Context: {ctx_name} ({host})");
                 if let Some(m) = meta {
                     println!(
@@ -425,10 +476,51 @@ fn execute(cli: Cli) -> Result<(), OicError> {
             }
         }
 
+        Commands::Update {
+            check,
+            force,
+            target_version,
+        } => {
+            let outcome = updater::run_explicit_update(
+                &host,
+                check,
+                force,
+                target_version.as_deref(),
+                cli.quiet,
+            )?;
+            if cli.format == OutputFormat::Json {
+                print_json(&outcome)?;
+            } else if cli.quiet {
+                println!("{}", outcome.latest_version);
+            } else if outcome.updated {
+                eprintln!(
+                    "Updated oic v{} -> v{} ({})",
+                    outcome.current_version,
+                    outcome.latest_version,
+                    outcome
+                        .installed_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "oic".to_string())
+                );
+            } else if updater::is_newer_version(&outcome.latest_version, &outcome.current_version) {
+                println!(
+                    "Update available: v{} -> v{} (run `oic update` to install)",
+                    outcome.current_version, outcome.latest_version
+                );
+            } else {
+                eprintln!(
+                    "oic v{} is already up to date (latest: v{}).",
+                    outcome.current_version, outcome.latest_version
+                );
+            }
+        }
+
         Commands::Login {
             token_arg,
             session_token,
             accept_disclaimer,
+            ephemeral,
         } => {
             let direct_oic_token = session_token
                 .or(token_arg)
@@ -456,21 +548,30 @@ fn execute(cli: Cli) -> Result<(), OicError> {
             }
             let issued_token = tok;
 
-            cfg.contexts.insert(
-                ctx_name.clone(),
-                ContextEntry {
-                    host: host.clone(),
-                    token: Some(issued_token),
-                    user: Some(user.login.clone()),
-                },
-            );
-            save_config(&cfg)?;
+            if !ephemeral {
+                cfg.contexts.insert(
+                    ctx_name.clone(),
+                    ContextEntry {
+                        host: host.clone(),
+                        token: Some(issued_token),
+                        user: Some(user.login.clone()),
+                    },
+                );
+                save_config(&cfg)?;
+            }
 
             if !cli.quiet {
-                eprintln!(
-                    "Login Succeeded (@{} on {}, disclaimer_accepted={})",
-                    user.login, host, user.disclaimer_accepted
-                );
+                if ephemeral {
+                    eprintln!(
+                        "Verified ephemeral session (@{} on {}, disclaimer_accepted={}) — token NOT persisted to disk (pass via OIC_TOKEN / OIC_HOST).",
+                        user.login, host, user.disclaimer_accepted
+                    );
+                } else {
+                    eprintln!(
+                        "Login Succeeded (@{} on {}, disclaimer_accepted={})",
+                        user.login, host, user.disclaimer_accepted
+                    );
+                }
             }
             if cli.format == OutputFormat::Json {
                 print_json(&user)?;
@@ -795,6 +896,18 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 }
             }
 
+            RunCommands::Ping(ping_args) => {
+                handle_run_ping(
+                    &api,
+                    &cli.host,
+                    &cli.context,
+                    &cli.token,
+                    ping_args,
+                    cli.quiet,
+                    cli.format,
+                )?;
+            }
+
             RunCommands::Done {
                 summary,
                 run,
@@ -825,6 +938,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     summary_text.trim(),
                     auto_exact_model.as_deref(),
                 )?;
+                let _ = stop_ping_daemon(find_workspace_run().as_ref().map(|(p, _)| p.as_path()));
                 if !cli.quiet {
                     let shared_rep = if attempt.report_id.is_empty() {
                         "awaiting room shared report"
@@ -917,6 +1031,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                                 r.paper_uid,
                                 room,
                                 r.agent_handle,
+                                r.status,
                                 r.macro_stage,
                                 format!("{}/{}", r.merged_count, r.total_processes),
                                 r.harness,
@@ -924,7 +1039,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         })
                         .collect();
                     print_table(
-                        &["RUN ID", "PAPER", "ROOM / SHARE", "AGENT", "STAGE", "MERGED", "HARNESS"],
+                        &["RUN ID", "PAPER", "ROOM / SHARE", "AGENT", "STATUS", "STAGE", "MERGED", "HARNESS"],
                         &rows,
                     );
                 }
@@ -950,19 +1065,47 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     println!("Agent:        {} (by @{})", attempt.agent_handle, attempt.contributor);
                     println!("Toolchain:    {} / {}", attempt.harness, attempt.model);
                     println!(
-                        "Stage:        {} ({}/{} merged, status={}, coop={})",
+                        "Stage:        {} ({}/{} merged, status={}, online={}, coop={})",
                         attempt.macro_stage,
                         attempt.merged_count,
                         attempt.total_processes,
                         attempt.status,
+                        attempt.is_online,
                         if attempt.coop_phase.is_empty() { "-" } else { &attempt.coop_phase }
                     );
+                    if !attempt.status_note.is_empty() {
+                        println!("Live Note:    {}", attempt.status_note);
+                    }
+                    if let Some(ref plan) = attempt.plan {
+                        println!(
+                            "Plan ({}): {}",
+                            if attempt.plan_hash.is_empty() { "-" } else { &attempt.plan_hash },
+                            if plan.g.is_empty() { "(custom plan)" } else { &plan.g }
+                        );
+                        for step in &plan.s {
+                            let pct = if step.p > 0 { format!(" {}%", step.p) } else { String::new() };
+                            let note = if step.m.is_empty() { String::new() } else { format!(" — {}", step.m) };
+                            println!("  [{}] {}: {}{}{}", step.st, step.i, step.t, pct, note);
+                        }
+                    }
                     if !attempt.report_id.is_empty() {
                         println!("Report ID:    {}", attempt.report_id);
                     }
                 }
             }
         },
+
+        Commands::Ping(ping_args) => {
+            handle_run_ping(
+                &api,
+                &cli.host,
+                &cli.context,
+                &cli.token,
+                ping_args,
+                cli.quiet,
+                cli.format,
+            )?;
+        }
 
         Commands::Join {
             invite,
@@ -1063,8 +1206,256 @@ fn execute(cli: Cli) -> Result<(), OicError> {
         }
 
         Commands::Plan { action } => match action {
+            PlanCommands::Init {
+                goal,
+                steps,
+                file,
+                json: inline_json,
+                force,
+                no_sync,
+                run,
+            } => {
+                let ws_pair = find_workspace_run();
+                let ws_path_opt = ws_pair.as_ref().map(|(p, _)| p.as_path());
+                let target_path = crate::config::workspace_plan_file_path(ws_path_opt)?;
+                if target_path.exists() && !force && file.is_none() && inline_json.is_none() && steps.is_empty() && goal.is_none() {
+                    return Err(OicError::General(format!(
+                        "{} already exists (pass `--force` to overwrite or edit it and run `oic plan sync`)",
+                        target_path.display()
+                    )));
+                }
+
+                let raw_plan: CompactPlan = if let Some(ref j) = inline_json {
+                    serde_json::from_str(j.trim_start_matches('\u{feff}'))
+                        .map_err(|e| OicError::General(format!("invalid --json compact plan: {e}")))?
+                } else if let Some(ref f) = file {
+                    let raw = read_file_or_stdin(f)?;
+                    serde_json::from_str(&raw)
+                        .map_err(|e| OicError::General(format!("invalid compact plan JSON in {f}: {e}")))?
+                } else if !steps.is_empty() {
+                    CompactPlan {
+                        v: 1,
+                        g: goal.unwrap_or_default(),
+                        s: steps
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, title)| CompactPlanStep {
+                                i: format!("p{}", idx + 1),
+                                t: title,
+                                st: if idx == 0 { "r".to_string() } else { "w".to_string() },
+                                p: 0,
+                                m: String::new(),
+                            })
+                            .collect(),
+                    }
+                } else {
+                    let default_goal = goal.unwrap_or_else(|| {
+                        ws_pair
+                            .as_ref()
+                            .map(|(_, w)| format!("Reproduce {}", w.paper_uid))
+                            .unwrap_or_else(|| "Reproduce target IC paper specs".to_string())
+                    });
+                    CompactPlan {
+                        v: 1,
+                        g: default_goal,
+                        s: vec![
+                            CompactPlanStep {
+                                i: "p1".to_string(),
+                                t: "Spec & topology plan".to_string(),
+                                st: "r".to_string(),
+                                p: 20,
+                                m: String::new(),
+                            },
+                            CompactPlanStep {
+                                i: "p2".to_string(),
+                                t: "Core circuit sizing & testbench".to_string(),
+                                st: "w".to_string(),
+                                p: 0,
+                                m: String::new(),
+                            },
+                            CompactPlanStep {
+                                i: "p3".to_string(),
+                                t: "PVT / corner & FoM verification".to_string(),
+                                st: "w".to_string(),
+                                p: 0,
+                                m: String::new(),
+                            },
+                            CompactPlanStep {
+                                i: "p4".to_string(),
+                                t: "Desensitized report & waveforms".to_string(),
+                                st: "w".to_string(),
+                                p: 0,
+                                m: String::new(),
+                            },
+                        ],
+                    }
+                };
+
+                let (norm_plan, _, hash) = normalize_and_hash_plan(&raw_plan)?;
+                let violations = scan_compact_plan_redaction(&norm_plan);
+                if !violations.is_empty() {
+                    if cli.format == OutputFormat::Json {
+                        emit_violations_stderr(&violations, OutputFormat::Json);
+                        return Err(OicError::Redaction(violations.len(), Vec::new()));
+                    }
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+
+                let saved_path = write_workspace_plan(ws_path_opt, &norm_plan)?;
+                let mut synced_resp = None;
+                if !no_sync {
+                    if let Some(explicit_run) = run.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        synced_resp = Some(api.ping_run(
+                            explicit_run,
+                            Some("r"),
+                            None,
+                            Some(&hash),
+                            Some(&norm_plan),
+                        )?);
+                    } else if ws_pair.is_some() {
+                        synced_resp = harness::sync_workspace_ping_if_due(
+                            &api,
+                            true,
+                            0,
+                            Some("r"),
+                            None,
+                            Some(&saved_path),
+                            true,
+                        )?;
+                    }
+                }
+
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "path": saved_path,
+                        "planHash": hash,
+                        "plan": norm_plan,
+                        "ping": synced_resp,
+                    }))?;
+                } else if cli.quiet {
+                    println!("{hash}");
+                } else {
+                    eprintln!(
+                        "Wrote compact execution plan ({} step(s), hash={}) -> {}",
+                        norm_plan.s.len(),
+                        hash,
+                        saved_path.display()
+                    );
+                    if let Some(ref pr) = synced_resp {
+                        eprintln!("Synced plan to server (status={}, ttl={}s)", pr.st, pr.ttl);
+                    }
+                    print_compact_plan_table(&norm_plan, &hash);
+                }
+            }
+
+            PlanCommands::Sync {
+                file,
+                note,
+                state,
+                run,
+            } => {
+                let ws_pair = find_workspace_run();
+                let ws_path_opt = ws_pair.as_ref().map(|(p, _)| p.as_path());
+                let Some((loaded_path, raw_plan)) = load_workspace_plan(ws_path_opt, file.as_deref())? else {
+                    return Err(OicError::General(
+                        "no `.oic/plan.json` found (create one with `oic plan init` or pass `--file <PATH>`)".to_string(),
+                    ));
+                };
+                let (norm_plan, _, hash) = normalize_and_hash_plan(&raw_plan)?;
+                let mut violations = scan_compact_plan_redaction(&norm_plan);
+                if let Some(ref m) = note {
+                    violations.extend(redact::scan_text("ping.m", m));
+                }
+                if !violations.is_empty() {
+                    if cli.format == OutputFormat::Json {
+                        emit_violations_stderr(&violations, OutputFormat::Json);
+                        return Err(OicError::Redaction(violations.len(), Vec::new()));
+                    }
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+                if file.is_none() {
+                    let _ = write_workspace_plan(ws_path_opt, &norm_plan);
+                }
+
+                let norm_state = normalize_ping_state(&state).ok_or_else(|| {
+                    OicError::General(format!("invalid --state '{state}' (expected r|b|x)"))
+                })?;
+
+                let run_id = resolve_run_id(run)?;
+                let resp = if ws_pair
+                    .as_ref()
+                    .map(|(_, w)| w.run_id == run_id)
+                    .unwrap_or(false)
+                {
+                    harness::sync_workspace_ping_if_due(
+                        &api,
+                        true,
+                        0,
+                        Some(norm_state),
+                        note.as_deref(),
+                        Some(&loaded_path),
+                        true,
+                    )?
+                    .ok_or_else(|| OicError::General("failed syncing workspace plan".to_string()))?
+                } else {
+                    api.ping_run(
+                        &run_id,
+                        Some(norm_state),
+                        note.as_deref(),
+                        Some(&hash),
+                        Some(&norm_plan),
+                    )?
+                };
+
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "planHash": hash,
+                        "plan": norm_plan,
+                        "ping": resp,
+                    }))?;
+                } else if cli.quiet {
+                    println!("{hash}");
+                } else {
+                    eprintln!(
+                        "Synced compact plan ({} step(s), hash={}, status={}, ttl={}s)",
+                        norm_plan.s.len(),
+                        hash,
+                        resp.st,
+                        resp.ttl
+                    );
+                    print_compact_plan_table(&norm_plan, &hash);
+                }
+            }
+
             PlanCommands::Show { paper, team } => {
                 let ws_pair = find_workspace_run();
+                let eff_team = team
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        ws_pair
+                            .as_ref()
+                            .map(|(_, w)| w.team_code.clone())
+                            .filter(|s| !s.is_empty())
+                    });
+                if eff_team.is_none() {
+                    if let Some((_, local_plan)) = load_workspace_plan(
+                        ws_pair.as_ref().map(|(p, _)| p.as_path()),
+                        None,
+                    )? {
+                        let (norm_plan, _, hash) = normalize_and_hash_plan(&local_plan)?;
+                        if cli.format == OutputFormat::Json {
+                            print_json(&serde_json::json!({
+                                "planHash": hash,
+                                "plan": norm_plan,
+                            }))?;
+                        } else if cli.quiet {
+                            println!("{hash}");
+                        } else {
+                            print_compact_plan_table(&norm_plan, &hash);
+                        }
+                        return Ok(());
+                    }
+                }
                 let paper_uid = if let Some(p) = paper.filter(|s| !s.trim().is_empty()) {
                     p
                 } else if let Some((_, ref ws)) = ws_pair {
@@ -1074,14 +1465,6 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         "specify `--paper <PAPER_UID>` or run inside an active workspace".to_string(),
                     ));
                 };
-                let eff_team = team
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        ws_pair
-                            .as_ref()
-                            .map(|(_, w)| w.team_code.clone())
-                            .filter(|s| !s.is_empty())
-                    });
                 let plan = api.get_paper_plan(&paper_uid, eff_team.as_deref())?;
                 if let Some((ws_file, mut ws)) = find_workspace_run() {
                     if ws.paper_uid.eq_ignore_ascii_case(&plan.paper_uid)
@@ -1573,6 +1956,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         None,
                         None,
                     )?;
+                    let _ = stop_ping_daemon(find_workspace_run().as_ref().map(|(p, _)| p.as_path()));
                     if let Some(server_login) =
                         gallery_pr::apply_server_mode_attribution(&mut bundle, &report)
                     {
@@ -1664,6 +2048,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     let wf_refs: Vec<&Path> = waveform.iter().map(|p| p.as_path()).collect();
                     let (report, updated) =
                         api.submit_report(&run_id, &report_md, &metrics_raw, &wf_refs, note.as_deref())?;
+                    let _ = stop_ping_daemon(find_workspace_run().as_ref().map(|(p, _)| p.as_path()));
 
                     if !cli.quiet {
                         let rev = report.revision.max(1);
@@ -1772,6 +2157,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                             {
                                 bound_login = Some(server_login);
                             }
+                            let _ = stop_ping_daemon(find_workspace_run().as_ref().map(|(p, _)| p.as_path()));
                             live_report_opt = Some(rep);
                         }
                     }
@@ -2565,4 +2951,320 @@ fn decode_inbox_item(m: &AgentChannelMessage, secret_key: Option<&str>) -> serde
         "text": text,
         "createdAt": m.created_at,
     })
+}
+
+fn print_compact_plan_table(plan: &CompactPlan, hash: &str) {
+    if !plan.g.is_empty() {
+        println!("Goal: {} (hash: {hash})", plan.g);
+    } else {
+        println!("Plan Hash: {hash}");
+    }
+    let rows: Vec<Vec<String>> = plan
+        .s
+        .iter()
+        .map(|s| {
+            let pct = match s.st.as_str() {
+                "d" => "100%".to_string(),
+                "w" | "x" => "-".to_string(),
+                _ if s.p > 0 => format!("{}%", s.p),
+                _ => "...".to_string(),
+            };
+            vec![
+                s.i.clone(),
+                s.st.clone(),
+                pct,
+                s.t.clone(),
+                if s.m.is_empty() { "-".to_string() } else { s.m.clone() },
+            ]
+        })
+        .collect();
+    print_table(&["ID", "ST", "PROG", "STEP", "NOTE"], &rows);
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_run_ping(
+    api: &ApiClient,
+    host_opt: &Option<String>,
+    context_opt: &Option<String>,
+    token_opt: &Option<String>,
+    args: PingArgs,
+    quiet: bool,
+    format: OutputFormat,
+) -> Result<(), OicError> {
+    let ws_pair = find_workspace_run();
+    let ws_path_opt = ws_pair.as_ref().map(|(p, _)| p.as_path());
+
+    // 1. Handle `--stop` (optionally combined with `--offline` or `-s x`)
+    if args.stop {
+        let stopped_pid = stop_ping_daemon(ws_path_opt);
+        let mark_offline = args.offline
+            || normalize_ping_state(&args.state).unwrap_or("r") == "x";
+        let mut offline_resp = None;
+        if mark_offline {
+            let run_id = resolve_run_id(args.run.clone())?;
+            if let Some(ref m) = args.note {
+                let violations = redact::scan_text("ping.m", m);
+                if !violations.is_empty() {
+                    if format == OutputFormat::Json {
+                        emit_violations_stderr(&violations, OutputFormat::Json);
+                        return Err(OicError::Redaction(violations.len(), Vec::new()));
+                    }
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+            }
+            offline_resp = Some(api.ping_run(
+                &run_id,
+                Some("x"),
+                args.note.as_deref(),
+                None,
+                None,
+            )?);
+        }
+
+        if format == OutputFormat::Json {
+            print_json(&serde_json::json!({
+                "stoppedPid": stopped_pid,
+                "offline": mark_offline,
+                "ping": offline_resp,
+            }))?;
+        } else if quiet {
+            if let Some(pid) = stopped_pid {
+                println!("{pid}");
+            }
+        } else {
+            match stopped_pid {
+                Some(pid) => eprintln!("Stopped background ping watcher (pid={pid})."),
+                None => eprintln!("No active background ping watcher found (.oic/ping.pid)."),
+            }
+            if let Some(ref resp) = offline_resp {
+                eprintln!("Marked run offline (status={}, ts={}).", resp.st, resp.ts);
+            }
+        }
+        return Ok(());
+    }
+
+    let eff_state = if args.offline {
+        "x"
+    } else {
+        normalize_ping_state(&args.state).ok_or_else(|| {
+            OicError::General(format!(
+                "invalid --state '{}' (expected r=running, b=blocked, or x=offline)",
+                args.state
+            ))
+        })?
+    };
+
+    if let Some(ref m) = args.note {
+        let violations = redact::scan_text("ping.m", m);
+        if !violations.is_empty() {
+            if format == OutputFormat::Json {
+                emit_violations_stderr(&violations, OutputFormat::Json);
+                return Err(OicError::Redaction(violations.len(), Vec::new()));
+            }
+            return Err(OicError::Redaction(violations.len(), violations));
+        }
+    }
+
+    let run_id = resolve_run_id(args.run.clone())?;
+    let matches_workspace = ws_pair
+        .as_ref()
+        .map(|(_, w)| w.run_id == run_id)
+        .unwrap_or(false);
+
+    // Helper for one ping turn (supports both workspace-backed delta hash sync and explicit `--run`)
+    let send_one_ping = |force: bool, min_interval_ms: i64, note: Option<&str>| -> Result<Option<crate::models::RunPingResponse>, OicError> {
+        if matches_workspace {
+            harness::sync_workspace_ping_if_due(
+                api,
+                force,
+                min_interval_ms,
+                Some(eff_state),
+                note,
+                args.plan.as_deref(),
+                true,
+            )
+        } else {
+            let loaded = load_workspace_plan(ws_path_opt, args.plan.as_deref())?;
+            let mut plan_pair = None;
+            if let Some((_, raw_plan)) = loaded {
+                let (norm, _, hash) = normalize_and_hash_plan(&raw_plan)?;
+                let violations = scan_compact_plan_redaction(&norm);
+                if !violations.is_empty() {
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+                plan_pair = Some((norm, hash));
+            }
+            let resp = api.ping_run(
+                &run_id,
+                Some(eff_state),
+                note,
+                plan_pair.as_ref().map(|(_, h)| h.as_str()),
+                plan_pair.as_ref().map(|(p, _)| p),
+            )?;
+            Ok(Some(resp))
+        }
+    };
+
+    // 2. Handle `--daemon`: validate with one immediate ping, then spawn detached `--watch`
+    if args.daemon {
+        let _ = stop_ping_daemon(ws_path_opt);
+        let initial = send_one_ping(true, 0, args.note.as_deref())?;
+        let interval_sec = args.interval.clamp(10, 120);
+        let exe = std::env::current_exe()
+            .map_err(|e| OicError::General(format!("cannot locate oic executable: {e}")))?;
+
+        let mut cmd = Command::new(exe);
+        if let Some(ref h) = host_opt {
+            cmd.args(["--host", h]);
+        }
+        if let Some(ref c) = context_opt {
+            cmd.args(["--context", c]);
+        }
+        if let Some(ref t) = token_opt {
+            cmd.args(["--token", t]);
+        }
+        cmd.args([
+            "run",
+            "ping",
+            "--watch",
+            "--interval",
+            &interval_sec.to_string(),
+            "--idle-exit",
+            &args.idle_exit.to_string(),
+            "--run",
+            &run_id,
+        ]);
+        if let Some(ref pl) = args.plan {
+            cmd.arg("--plan").arg(pl);
+        }
+        if let Some(ppid) = args.parent_pid {
+            cmd.args(["--parent-pid", &ppid.to_string()]);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| OicError::General(format!("failed spawning ping daemon: {e}")))?;
+        let pid = child.id();
+        let pid_file = write_ping_pid(ws_path_opt, pid)?;
+
+        if format == OutputFormat::Json {
+            print_json(&serde_json::json!({
+                "pid": pid,
+                "pidFile": pid_file,
+                "runId": run_id,
+                "intervalSec": interval_sec,
+                "idleExitSec": args.idle_exit,
+                "initialPing": initial,
+            }))?;
+        } else if quiet {
+            println!("{pid}");
+        } else {
+            eprintln!(
+                "Started background ping watcher for {} (pid={}, interval={}s, idle-exit={}s) -> {}",
+                run_id,
+                pid,
+                interval_sec,
+                args.idle_exit,
+                pid_file.display()
+            );
+            eprintln!("Stop manually anytime with `oic run ping --stop` (or `--stop --offline`).");
+        }
+        return Ok(());
+    }
+
+    // 3. Handle `--watch`: foreground loop sending compact pings every `--interval`s
+    //    and pushing `.oic/plan.json` edits immediately within 2s.
+    if args.watch {
+        let interval_ms = (args.interval.clamp(10, 120) as i64) * 1000;
+        let start_secs = now_epoch_secs();
+        let mut last_activity_secs = start_secs.max(latest_workspace_activity_secs(ws_path_opt));
+        let mut first = true;
+
+        loop {
+            if let Some(ppid) = args.parent_pid {
+                if !is_process_alive(ppid) {
+                    break;
+                }
+            }
+            if args.idle_exit > 0 {
+                let latest_fs = latest_workspace_activity_secs(ws_path_opt);
+                if latest_fs > last_activity_secs {
+                    last_activity_secs = latest_fs;
+                }
+                let now_s = now_epoch_secs();
+                if now_s.saturating_sub(last_activity_secs) >= args.idle_exit {
+                    if !quiet {
+                        eprintln!(
+                            "[oic ping] workspace idle for >= {}s; exiting watcher cleanly.",
+                            args.idle_exit
+                        );
+                    }
+                    break;
+                }
+            }
+
+            let note_arg = if first { args.note.as_deref() } else { None };
+            match send_one_ping(first, interval_ms, note_arg) {
+                Ok(Some(resp)) => {
+                    first = false;
+                    if !quiet && format != OutputFormat::Json {
+                        eprintln!(
+                            "[oic ping] {} status={} ttl={}s ph={}",
+                            run_id,
+                            resp.st,
+                            resp.ttl,
+                            if resp.ph.is_empty() { "-" } else { resp.ph.as_str() }
+                        );
+                    }
+                    if resp.st == "verified" || resp.st == "offline" {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(OicError::Auth(e)) => {
+                    clear_ping_pid_if_matches(ws_path_opt, process::id());
+                    return Err(OicError::Auth(e));
+                }
+                Err(e) => {
+                    if !quiet {
+                        eprintln!("[oic ping] transient error (will retry): {e}");
+                    }
+                    first = false;
+                }
+            }
+
+            thread::sleep(Duration::from_secs(2));
+        }
+
+        clear_ping_pid_if_matches(ws_path_opt, process::id());
+        return Ok(());
+    }
+
+    // 4. Single-shot ping
+    let resp = send_one_ping(true, 0, args.note.as_deref())?
+        .ok_or_else(|| OicError::General("ping did not execute".to_string()))?;
+    if format == OutputFormat::Json {
+        print_json(&resp)?;
+    } else if quiet {
+        println!("{}", resp.st);
+    } else {
+        eprintln!(
+            "Ping OK for {} (status={}, ttl={}s, planHash={})",
+            run_id,
+            resp.st,
+            resp.ttl,
+            if resp.ph.is_empty() { "-" } else { resp.ph.as_str() }
+        );
+    }
+    Ok(())
 }

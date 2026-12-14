@@ -37,19 +37,39 @@ case "$OS" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-  URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+  BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
-  URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
+  BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
+URL="${BASE_URL}/${ASSET}"
+SUMS_URL="${BASE_URL}/SHA256SUMS"
 
 mkdir -p "$INSTALL_DIR"
-TMP_BIN="$(mktemp)"
-trap 'rm -f "$TMP_BIN"' EXIT
+TMP_BIN="$(mktemp "${INSTALL_DIR}/.oic.install.XXXXXX")"
+TMP_SUMS="$(mktemp "${INSTALL_DIR}/.oic.sums.XXXXXX")"
+trap 'rm -f "$TMP_BIN" "$TMP_SUMS"' EXIT
 
 echo "Downloading ${URL} ..." >&2
 curl -fsSL "$URL" -o "$TMP_BIN"
+
+if curl -fsSL "$SUMS_URL" -o "$TMP_SUMS" 2>/dev/null; then
+  EXPECTED="$(awk -v f="$ASSET" '{gsub(/^\*/, "", $2); if ($2 == f || $2 ~ "/" f "$") { print tolower($1); exit }}' "$TMP_SUMS")"
+  if [ -n "$EXPECTED" ]; then
+    ACTUAL=""
+    if command -v sha256sum >/dev/null 2>&1; then
+      ACTUAL="$(sha256sum "$TMP_BIN" | awk '{print tolower($1)}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      ACTUAL="$(shasum -a 256 "$TMP_BIN" | awk '{print tolower($1)}')"
+    fi
+    if [ -n "$ACTUAL" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
+      echo "oic-install: SHA-256 verification failed for ${ASSET} (expected ${EXPECTED}, got ${ACTUAL})" >&2
+      exit 1
+    fi
+  fi
+fi
+
 chmod +x "$TMP_BIN"
-mv "$TMP_BIN" "${INSTALL_DIR}/oic"
+mv -f "$TMP_BIN" "${INSTALL_DIR}/oic"
 
 echo "Installed oic -> ${INSTALL_DIR}/oic" >&2
 echo "Ensure ${INSTALL_DIR} is in your PATH, then run: oic version" >&2
