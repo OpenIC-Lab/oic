@@ -414,6 +414,18 @@ pub enum RunCommands {
         #[arg(long)]
         mine: bool,
     },
+    /// Resume your historical ONLINE run in SOLO or a fresh invite-only TEAM
+    Migrate {
+        /// Run ID (defaults to the nearest workspace, including retired runs)
+        #[arg(long)]
+        run: Option<String>,
+        /// TEAM creates a new private room without former members or messages
+        #[arg(long, value_parser = ["solo", "team"])]
+        to: String,
+        /// Migrate remotely without writing the local workspace
+        #[arg(long)]
+        no_workspace: bool,
+    },
     /// Inspect an Agent run (defaults to active workspace run)
     Inspect {
         run: Option<String>,

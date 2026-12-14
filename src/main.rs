@@ -6,6 +6,7 @@ mod gallery_pr;
 mod harness;
 mod mcp;
 mod models;
+mod migration;
 mod output;
 mod redact;
 mod telemetry;
@@ -380,7 +381,10 @@ fn resolve_run_id(explicit: Option<String>) -> Result<String, OicError> {
             return Ok(trimmed.to_string());
         }
     }
-    if let Some((_, ws)) = find_workspace_run() {
+    if let Some((_, ws)) = config::nearest_workspace_run()? {
+        if !matches!(ws.track_mode.as_str(), "solo" | "fork" | "team") {
+            return Err(OicError::General(migration::hint(&ws.run_id)));
+        }
         return Ok(ws.run_id);
     }
     Err(OicError::General(
@@ -840,6 +844,10 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 )?;
             }
 
+            RunCommands::Migrate { run, to, no_workspace } => {
+                migration::migrate(&api, run, &to, no_workspace, cli.format, cli.quiet)?;
+            }
+
             RunCommands::Hook {
                 stage,
                 summary,
@@ -1012,7 +1020,9 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         .into_iter()
                         .map(|r| {
                             let mode_norm = r.track_mode.to_ascii_lowercase();
-                            let room = if mode_norm == "solo" || mode_norm == "fork" {
+                            let room = if migration::pending(&r) {
+                                "待迁移 / migrate".to_string()
+                            } else if mode_norm == "solo" || mode_norm == "fork" {
                                 "solo (100%)".to_string()
                             } else if r.contribution_pct > 0.0 {
                                 format!(
@@ -1046,8 +1056,11 @@ fn execute(cli: Cli) -> Result<(), OicError> {
             }
 
             RunCommands::Inspect { run } => {
-                let run_id = resolve_run_id(run)?;
+                let run_id = migration::resolve_id(run)?;
                 let attempt = api.inspect_run(&run_id)?;
+                if migration::pending(&attempt) && !cli.quiet {
+                    eprintln!("{}", migration::hint(&run_id));
+                }
                 if cli.format == OutputFormat::Json {
                     print_json(&attempt)?;
                 } else if cli.quiet {

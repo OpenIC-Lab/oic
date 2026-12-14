@@ -175,25 +175,30 @@ pub fn save_workspace_run_at(file: &Path, state: &WorkspaceRunState) -> Result<(
 }
 
 pub fn find_workspace_run() -> Option<(PathBuf, WorkspaceRunState)> {
-    let cwd = env::current_dir().ok()?;
-    let mut cur: Option<&Path> = Some(cwd.as_path());
+    // Never resume an ONLINE workspace for normal commands.
+    nearest_workspace_run().ok().flatten().filter(|(_, ws)| {
+        matches!(ws.track_mode.as_str(), "solo" | "fork" | "team")
+    })
+}
 
-    while let Some(dir) = cur {
-        let candidate = dir.join(".oic").join("current_run.json");
-        if candidate.is_file() {
-            if let Ok(raw) = fs::read_to_string(&candidate) {
-                if let Ok(st) = serde_json::from_str::<WorkspaceRunState>(&raw) {
-                    // Do not resume a retired public workspace or fall through to a parent one.
-                    if !matches!(st.track_mode.as_str(), "solo" | "fork" | "team") {
-                        return None;
-                    }
-                    return Some((candidate, st));
-                }
+// Only inspection and explicit migration may use a retired binding. A
+// malformed child file must not fall through to a different parent run.
+pub fn nearest_workspace_run() -> Result<Option<(PathBuf, WorkspaceRunState)>, OicError> {
+    let cwd = env::current_dir().map_err(|e| OicError::General(e.to_string()))?;
+    for dir in cwd.ancestors() {
+        let file = dir.join(".oic").join("current_run.json");
+        match fs::read_to_string(&file) {
+            Ok(raw) => {
+                let state = serde_json::from_str(&raw).map_err(|e| {
+                    OicError::General(format!("invalid {}: {e}", file.display()))
+                })?;
+                return Ok(Some((file, state)));
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(OicError::General(format!("cannot read {}: {e}", file.display()))),
         }
-        cur = dir.parent();
     }
-    None
+    Ok(None)
 }
 
 pub fn render_readonly_plan_markdown(plan: &PaperSquadPlan) -> String {

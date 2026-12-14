@@ -133,6 +133,10 @@ impl ApiClient {
             .map(str::to_string);
         maybe_warn_outdated_cli(latest_cli.as_deref());
         let status = resp.status();
+        let run_id = resp.url().path().strip_prefix("/api/v1/runs/")
+            .and_then(|p| p.split('/').next())
+            .filter(|id| id.starts_with("run-") && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            .unwrap_or("<RUN_ID>").to_owned();
         let body = resp
             .text()
             .map_err(|e| OicError::Network(format!("failed reading server response: {e}")))?;
@@ -155,6 +159,15 @@ impl ApiClient {
             env.error
         };
 
+        if env.code == "RUN_MIGRATION_REQUIRED" {
+            return Err(OicError::General(format!(
+                "[{}] {msg}  oic run migrate --run {run_id} --to solo (or --to team)",
+                env.code
+            )));
+        }
+        if env.code.starts_with("RUN_") {
+            return Err(OicError::General(format!("[{}] {msg}", env.code)));
+        }
         if status == StatusCode::UNAUTHORIZED {
             return Err(OicError::Auth(msg));
         }
@@ -559,6 +572,22 @@ impl ApiClient {
         }
         let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
         Self::decode_response(resp)
+    }
+
+    pub fn migrate_run(&self, run_id: &str, to: &str) -> Result<AgentAttempt, OicError> {
+        let resp = self.http.post(self.url(&format!("/api/v1/runs/{run_id}/migrate")))
+            .header("Authorization", self.auth_header()?)
+            .json(&json!({"to": to}))
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let run: AgentAttempt = Self::decode_response(resp)?;
+        if run.id != run_id || run.track_mode != to || run.paper_uid.is_empty()
+            || (to == "team" && !run.squad_id.starts_with("sq-"))
+            || (to == "solo" && (!run.squad_id.is_empty() || !run.team_code.is_empty()))
+        {
+            return Err(OicError::General("Migration response does not match the requested run and room".into()));
+        }
+        Ok(run)
     }
 
     pub fn inspect_run(&self, run_id: &str) -> Result<AgentAttempt, OicError> {
