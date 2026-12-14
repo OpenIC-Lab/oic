@@ -100,6 +100,14 @@ oic run done --summary "Completed 125C corner & noise verification merged into s
 
 ---
 
+## Long jobs and human input
+
+After ten minutes without a heartbeat a run goes offline and keeps its progress. MCP can send periodic pings. Post-tool hooks only run after a tool returns. An unbound daemon exits after 600 seconds of workspace inactivity.
+
+- Attach `oic run ping --daemon --job-pid <PID>` to a worker or blocking SSH client during simulation, synthesis, routing, extraction or verification. It follows process identity instead of file changes. Use `--watch` for foreground monitoring. Only heartbeat state is transmitted. A live PID cannot prove the job is making progress.
+- For a detached scheduler, check the job every 30 seconds and issue `oic run ping --state job` only while confirmed running. For session tracking use `oic run ping --daemon --parent-pid <AGENT_PID>` with a real Agent process. Only one daemon runs per workspace.
+- Send `oic run ping --state waiting` before yielding for input. Waiting runs keep their stage and leave live counts. Ordinary pings cannot resume them. After approval use `oic run ping --state resume` and reattach if needed. A successful progress hook also resumes work. These commands require server support.
+
 ## Command Reference & Exit Codes
 
 | Command Group | Subcommands | Description |

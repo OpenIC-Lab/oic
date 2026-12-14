@@ -412,54 +412,99 @@ pub fn clear_ping_pid_if_matches(oic_dir_or_run_file: Option<&Path>, pid: u32) {
     }
 }
 
-pub fn is_process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
-/// Stops any background `oic run ping --daemon` process tracked in `.oic/ping.pid`
-/// and cleans up the pid file. Returns the terminated PID if one was active.
-pub fn stop_ping_daemon(oic_dir_or_run_file: Option<&Path>) -> Option<u32> {
-    let path = ping_pid_file_path(oic_dir_or_run_file).ok()?;
-    let raw = fs::read_to_string(&path).ok()?;
-    let _ = fs::remove_file(&path);
-    let pid = raw.trim().parse::<u32>().ok()?;
+/// Track the *same* process, not just a recycled PID. Read no command line,
+/// project path, log or network target. Treat zombies as finished.
+pub fn process_identity(pid: u32) -> Option<String> {
     if pid == 0 || pid == std::process::id() {
         return None;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Field 22 is the start time in ticks. The command in field 2 may contain ')'.
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        if matches!(fields.next()?, "Z" | "X") {
+            return None;
+        }
+        Some(fields.nth(18)?.to_owned())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let out = std::process::Command::new("ps")
+            .env("LC_ALL", "C")
+            .args(["-p", &pid.to_string(), "-o", "stat=,lstart="])
+            .output()
+            .ok()?;
+        let info = String::from_utf8(out.stdout).ok()?;
+        let mut fields = info.split_whitespace();
+        if !out.status.success() || fields.next()?.contains('Z') {
+            return None;
+        }
+        let start = fields.collect::<Vec<_>>().join(" ");
+        (!start.is_empty()).then_some(start)
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let query =
+            format!("(Get-Process -Id {pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks");
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &query])
+            .output()
+            .ok()?;
+        let start = String::from_utf8(out.stdout)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        out.status.success().then(|| start.to_string())
     }
-    Some(pid)
+    #[cfg(not(any(unix, windows)))]
+    None
+}
+
+/// The PID file is a lease, not permission to signal an arbitrary process.
+/// A watcher checks it before each turn and exits if stopped or replaced.
+pub fn owns_ping_pid(ws: Option<&Path>, pid: u32) -> bool {
+    ping_pid_file_path(ws)
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        == Some(pid)
+}
+
+pub fn stop_ping_daemon(oic_dir_or_run_file: Option<&Path>) -> Option<u32> {
+    let path = ping_pid_file_path(oic_dir_or_run_file).ok()?;
+    let raw = fs::read_to_string(&path).ok()?;
+    fs::remove_file(&path).ok()?;
+    raw.trim().parse::<u32>().ok().filter(|pid| *pid != 0)
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+
+    #[test]
+    fn stale_watcher_file_cannot_signal_an_unrelated_process() {
+        let root = std::env::temp_dir().join(format!("oic-watch-{}", std::process::id()));
+        let state = root.join(".oic").join("current_run.json");
+        let ws = Some(state.as_path());
+        let pid = std::process::id();
+        write_ping_pid(ws, pid).unwrap();
+        assert!(owns_ping_pid(ws, pid));
+        write_ping_pid(ws, pid + 1).unwrap();
+        assert!(!owns_ping_pid(ws, pid));
+        clear_ping_pid_if_matches(ws, pid);
+        assert_eq!(stop_ping_daemon(ws), Some(pid + 1));
+        assert!(!owns_ping_pid(ws, pid + 1));
+        let _ = fs::remove_dir(root.join(".oic"));
+        let _ = fs::remove_dir(root);
+    }
+
+    #[test]
+    fn invalid_or_self_bound_watchers_are_rejected() {
+        assert!(process_identity(0).is_none());
+        assert!(process_identity(std::process::id()).is_none());
+    }
 }
 
 /// Returns the latest modification timestamp (epoch seconds) across workspace root entries

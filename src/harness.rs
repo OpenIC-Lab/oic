@@ -594,8 +594,10 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
    - Update `.oic/plan.json` whenever a step changes and sync via `oic plan sync` (or MCP tool `oic_plan_sync`).
 3. **30s Liveness Heartbeat & 10-Min Offline Timeout**
    - Runs without a ping for >10 minutes automatically turn **offline (gray)** on the web dashboard.
-   - When `oic agent setup --auto` (MCP / hooks) is active, `oic` automatically sends compact 30s pings (`{"st":"r","ph":"<8-hex>"}`, ~25B) and attaches full `pl` only when `.oic/plan.json` changes.
-   - In bare shells / Docker / SSH without MCP/hooks, run `oic run ping --daemon` after starting a run (auto-exits if idle or on completion), or call `oic run ping -m "<brief status>"` periodically. When pausing/stopping early, run `oic run ping --stop --offline`.
+   - MCP can ping periodically. PostToolUse hooks run only after a tool returns. A plain detached watcher can exit after 600 seconds of workspace inactivity.
+   - For long jobs (simulation, synthesis, place and route, DRC, LVS, extraction, batch work), bind `oic run ping --daemon --job-pid <PID>` to the worker or foreground SSH client. For schedulers, verify the actual job is running before each `oic run ping --state job` (~30 s). Never bind to the short-lived submit command, idle shell or editor.
+   - For a long session without MCP, use `oic run ping --daemon --parent-pid <AGENT_PID>` with a real Agent process. Use `oic run ping --stop --offline` on an intentional stop.
+   - Before yielding for user input, send `oic run ping --state waiting` once. Only after confirmation use `oic run ping --state resume` and reattach a watcher if needed. Never advance the design stage for a pause. Use these states separately from plan sync.
 4. **TEAM only (Shared Squad Contract)**
    - Always inspect `.oic/PLAN.readonly.md` or run `oic plan show` before starting circuit modeling.
    - Lock an `OPEN` module slot via `oic plan claim <SLOT_ID>`. Never overwrite a slot locked by another peer.
@@ -801,7 +803,9 @@ pub fn sync_ping_for_loaded_workspace(
     let now = now_epoch_ms();
     let norm_state = match state_override {
         Some(raw) => normalize_ping_state(raw).ok_or_else(|| {
-            OicError::General(format!("invalid ping state '{raw}' (expected r|b|x)"))
+            OicError::General(format!(
+                "invalid ping state '{raw}' (expected r|b|x|waiting|resume|job)"
+            ))
         })?,
         None => "r",
     };
@@ -814,6 +818,18 @@ pub fn sync_ping_for_loaded_workspace(
             }
             return Ok(None);
         }
+    }
+
+    // Waiting and job signals never send a pending plan or move a progress stage.
+    if matches!(norm_state, "w" | "u" | "j") {
+        if explicit_plan_path.is_some() {
+            return Err(OicError::General(
+                "Sync the plan separately from job/wait/resume".into(),
+            ));
+        }
+        let resp = api.ping_run(&ws.run_id, Some(norm_state), note_override, None, None)?;
+        ws.last_ping_epoch_ms = now;
+        return Ok(Some(resp));
     }
 
     let loaded_plan: Option<(CompactPlan, String)> =

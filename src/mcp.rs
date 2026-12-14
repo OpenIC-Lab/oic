@@ -436,6 +436,9 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 check_clean(m)?;
             }
             if let Some(pl_val) = args.get("plan").filter(|v| !v.is_null()) {
+                if !matches!(crate::models::normalize_ping_state(state), Some("r" | "b" | "x")) {
+                    return Err("Sync the plan separately from job/wait/resume".into());
+                }
                 let raw_plan: CompactPlan = serde_json::from_value(pl_val.clone())
                     .map_err(|e| format!("invalid compact plan JSON: {e}"))?;
                 let (norm, _, _) = normalize_and_hash_plan(&raw_plan).map_err(|e| e.to_string())?;
@@ -451,6 +454,9 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
             let resp = sync_workspace_ping_if_due(api, true, 0, Some(state), note, None, true)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "No active workspace run".to_string())?;
+            if resp.waiting_for_user {
+                return Ok("Waiting for user input. Use state=resume after confirmation.".into());
+            }
             Ok(format!(
                 "Ping OK: status={}, ttl={}s, planHash={}",
                 resp.st,
@@ -972,11 +978,11 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "oic_run_ping",
-            "description": "Send a compact liveness ping (r=running, b=blocked, x=offline) with an optional brief status note and optional compact plan JSON (.oic/plan.json).",
+            "description": "Send a compact liveness ping (r=running, b=blocked, x=offline, job=confirmed active external job, waiting=requires human input, resume=explicit continuation) with an optional brief status note and optional compact plan JSON (.oic/plan.json).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "state": { "type": "string", "enum": ["r", "b", "x"], "default": "r" },
+                    "state": { "type": "string", "enum": ["r", "b", "x", "job", "waiting", "resume"], "default": "r" },
                     "note": { "type": "string", "description": "Concise desensitized live status note (<=120 chars)" },
                     "plan": { "type": "object", "description": "Optional compact plan JSON {v:1, g, s:[{i,t,st,p?,m?}]}" }
                 }

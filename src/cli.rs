@@ -6,7 +6,7 @@ use clap_complete::Shell;
 /// Shared arguments for `oic ping` and `oic run ping`.
 #[derive(Debug, Args)]
 pub struct PingArgs {
-    /// Liveness state code: `r` (running), `b` (blocked), or `x` (offline)
+    /// State: r (running), b (blocked), x (offline), waiting, resume, or job (confirmed active)
     #[arg(short = 's', long, default_value = "r")]
     pub state: String,
     /// Concise desensitized live status note (<=120 chars)
@@ -30,7 +30,11 @@ pub struct PingArgs {
     /// Auto-exit `--watch`/`--daemon` after N idle seconds with no workspace/plan changes (`0` disables, default `600`)
     #[arg(long, default_value_t = 600)]
     pub idle_exit: u64,
-    /// Exit `--watch` immediately if the given parent PID exits (anti-zombie guard)
+    /// Bind a watcher to a local EDA job, batch worker or foreground SSH process.
+    /// Its lifetime replaces the filesystem idle timer. Only a heartbeat leaves the host.
+    #[arg(long, conflicts_with_all = ["stop", "offline", "parent_pid", "plan"])]
+    pub job_pid: Option<u32>,
+    /// Exit when the Agent process exits, even if workspace files keep changing.
     #[arg(long)]
     pub parent_pid: Option<u32>,
     /// Stop any background `.oic/ping.pid` heartbeat watcher
@@ -1121,6 +1125,20 @@ mod tests {
             Cli::try_parse_from(["oic", "login", "--github-token", "ghp_xxx"]).is_err(),
             "oic login must authenticate exclusively via platform-allocated oic_... token"
         );
+    }
+
+    #[test]
+    fn binds_jobs_and_preserves_explicit_wait_resume_semantics() {
+        use crate::models::normalize_ping_state;
+        for (name, code) in [("job", "j"), ("waiting", "w"), ("resume", "u")] {
+            assert_eq!(normalize_ping_state(name), Some(code));
+            assert_eq!(normalize_ping_state(code), Some(code));
+        }
+        assert!(Cli::try_parse_from(["oic", "ping", "--daemon", "--job-pid", "1234"]).is_ok());
+        for opt in ["--offline", "--stop"] {
+            assert!(Cli::try_parse_from(["oic", "ping", "--job-pid", "1234", opt]).is_err());
+        }
+        assert!(Cli::try_parse_from(["oic", "ping", "--job-pid", "1234", "--parent-pid", "42"]).is_err());
     }
 
     #[test]

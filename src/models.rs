@@ -38,10 +38,13 @@ pub fn normalize_plan_step_status(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Maps ping liveness states into compact single-char wire codes (`r` | `b` | `x`).
+/// Map lifecycle and heartbeat requests to the compact wire protocol.
 pub fn normalize_ping_state(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "r" | "run" | "running" | "solving" | "ok" | "online" => Some("r"),
+        "j" | "job" => Some("j"),
+        "w" | "waiting" => Some("w"),
+        "u" | "resume" => Some("u"),
         "b" | "block" | "blocked" => Some("b"),
         "x" | "off" | "offline" | "stop" | "stopped" | "exit" => Some("x"),
         _ => None,
@@ -73,6 +76,8 @@ pub struct CompactPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunPingResponse {
+    #[serde(default)]
+    pub waiting_for_user: bool,
     pub ok: bool,
     pub ts: i64,
     pub ttl: i64,
@@ -348,6 +353,10 @@ pub struct HookEventRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentAttempt {
+    #[serde(default)]
+    pub waiting_for_user: bool,
+    #[serde(default)]
+    pub last_job_ping_at: i64,
     pub id: String,
     #[serde(default)]
     pub paper_uid: String,

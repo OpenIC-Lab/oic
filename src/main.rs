@@ -28,7 +28,7 @@ use crate::cli::{
 };
 use crate::client::ApiClient;
 use crate::config::{
-    clear_ping_pid_if_matches, find_workspace_run, is_process_alive,
+    clear_ping_pid_if_matches, find_workspace_run, process_identity,
     latest_workspace_activity_secs, load_config, load_workspace_plan,
     render_readonly_plan_markdown, resolve_endpoint_and_token, save_config, save_workspace_run_at,
     stop_ping_daemon, write_ping_pid, write_readonly_plan_markdown, write_workspace_plan,
@@ -1086,6 +1086,13 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         attempt.is_online,
                         if attempt.coop_phase.is_empty() { "-" } else { &attempt.coop_phase }
                     );
+                    if attempt.waiting_for_user {
+                        println!("Activity:     Waiting for confirmation (oic run ping --state resume)");
+                    } else if attempt.is_online && attempt.last_job_ping_at > 0
+                        && (now_epoch_secs() as i64 * 1000 - attempt.last_job_ping_at) <= 600_000
+                    {
+                        println!("Activity:     External job running");
+                    }
                     if !attempt.status_note.is_empty() {
                         println!("Live Note:    {}", attempt.status_note);
                     }
@@ -1390,7 +1397,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     let _ = write_workspace_plan(ws_path_opt, &norm_plan);
                 }
 
-                let norm_state = normalize_ping_state(&state).ok_or_else(|| {
+                let norm_state = normalize_ping_state(&state).filter(|st| matches!(*st, "r" | "b" | "x")).ok_or_else(|| {
                     OicError::General(format!("invalid --state '{state}' (expected r|b|x)"))
                 })?;
 
@@ -3017,8 +3024,7 @@ fn handle_run_ping(
     // 1. Handle `--stop` (optionally combined with `--offline` or `-s x`)
     if args.stop {
         let stopped_pid = stop_ping_daemon(ws_path_opt);
-        let mark_offline = args.offline
-            || normalize_ping_state(&args.state).unwrap_or("r") == "x";
+        let mark_offline = args.offline || normalize_ping_state(&args.state).unwrap_or("r") == "x";
         let mut offline_resp = None;
         if mark_offline {
             let run_id = resolve_run_id(args.run.clone())?;
@@ -3032,13 +3038,8 @@ fn handle_run_ping(
                     return Err(OicError::Redaction(violations.len(), violations));
                 }
             }
-            offline_resp = Some(api.ping_run(
-                &run_id,
-                Some("x"),
-                args.note.as_deref(),
-                None,
-                None,
-            )?);
+            offline_resp =
+                Some(api.ping_run(&run_id, Some("x"), args.note.as_deref(), None, None)?);
         }
 
         if format == OutputFormat::Json {
@@ -3053,7 +3054,7 @@ fn handle_run_ping(
             }
         } else {
             match stopped_pid {
-                Some(pid) => eprintln!("Stopped background ping watcher (pid={pid})."),
+                Some(pid) => eprintln!("Released background heartbeat registration (pid={pid})."),
                 None => eprintln!("No active background ping watcher found (.oic/ping.pid)."),
             }
             if let Some(ref resp) = offline_resp {
@@ -3063,12 +3064,40 @@ fn handle_run_ping(
         return Ok(());
     }
 
-    let eff_state = if args.offline {
+    let bound_pid = args.job_pid.or(args.parent_pid);
+    let watching = args.watch || args.daemon;
+    if bound_pid.is_some() && !watching {
+        return Err(OicError::General(
+            "PID binding requires --watch or --daemon".into(),
+        ));
+    }
+    // Check before sending a ping or replacing an existing watcher.
+    let managed_child = args.watch && std::env::var_os("OIC_MANAGED_PING").is_some();
+    let identity = bound_pid
+        .map(|pid| {
+            process_identity(pid).ok_or_else(|| {
+                if managed_child {
+                    clear_ping_pid_if_matches(ws_path_opt, process::id());
+                }
+                OicError::General(format!(
+                    "PID {pid} is not running or its start time cannot be read"
+                ))
+            })
+        })
+        .transpose()?;
+    let eff_state = if args.job_pid.is_some() {
+        if !matches!(normalize_ping_state(&args.state), Some("r" | "j")) {
+            return Err(OicError::General(
+                "--job-pid cannot be mixed with another state".into(),
+            ));
+        }
+        "j"
+    } else if args.offline {
         "x"
     } else {
         normalize_ping_state(&args.state).ok_or_else(|| {
             OicError::General(format!(
-                "invalid --state '{}' (expected r=running, b=blocked, or x=offline)",
+                "invalid --state '{}' (expected r, b, x, job, waiting, or resume)",
                 args.state
             ))
         })?
@@ -3086,13 +3115,32 @@ fn handle_run_ping(
     }
 
     let run_id = resolve_run_id(args.run.clone())?;
+    let presence_only = matches!(eff_state, "w" | "u" | "j");
+    if presence_only && args.plan.is_some() {
+        return Err(OicError::General(
+            "Sync the plan separately from job/wait/resume".into(),
+        ));
+    }
+    if watching && ((presence_only && args.job_pid.is_none()) || eff_state == "x") {
+        return Err(OicError::General(
+            "Use waiting/resume/offline once. Use --job-pid for a continuous job.".into(),
+        ));
+    }
     let matches_workspace = ws_pair
         .as_ref()
         .map(|(_, w)| w.run_id == run_id)
         .unwrap_or(false);
 
     // Helper for one ping turn (supports both workspace-backed delta hash sync and explicit `--run`)
-    let send_one_ping = |force: bool, min_interval_ms: i64, note: Option<&str>| -> Result<Option<crate::models::RunPingResponse>, OicError> {
+    let send_one_ping = |force: bool,
+                         min_interval_ms: i64,
+                         note: Option<&str>|
+     -> Result<Option<crate::models::RunPingResponse>, OicError> {
+        if presence_only {
+            return api
+                .ping_run(&run_id, Some(eff_state), note, None, None)
+                .map(Some);
+        }
         if matches_workspace {
             harness::sync_workspace_ping_if_due(
                 api,
@@ -3125,15 +3173,35 @@ fn handle_run_ping(
         }
     };
 
+    // An explicitly bound watcher lives only as long as its job/session.
+    // Detached unbound watchers keep the old workspace idle guard.
+    let idle_exit = if bound_pid.is_some() {
+        0
+    } else {
+        args.idle_exit
+    };
+
     // 2. Handle `--daemon`: validate with one immediate ping, then spawn detached `--watch`
     if args.daemon {
-        let _ = stop_ping_daemon(ws_path_opt);
         let initial = send_one_ping(true, 0, args.note.as_deref())?;
+        if initial
+            .as_ref()
+            .is_some_and(|r| r.waiting_for_user || r.st == "verified" || r.st == "offline")
+        {
+            return Err(OicError::General(
+                "Run inactive. Resume a waiting run explicitly before attaching a watcher.".into(),
+            ));
+        }
+        let _ = stop_ping_daemon(ws_path_opt);
         let interval_sec = args.interval.clamp(10, 120);
         let exe = std::env::current_exe()
             .map_err(|e| OicError::General(format!("cannot locate oic executable: {e}")))?;
 
         let mut cmd = Command::new(exe);
+        cmd.env("OIC_MANAGED_PING", &run_id);
+        if let Some(identity) = &identity {
+            cmd.env("OIC_BOUND_START", identity);
+        }
         if let Some(ref h) = host_opt {
             cmd.args(["--host", h]);
         }
@@ -3141,7 +3209,7 @@ fn handle_run_ping(
             cmd.args(["--context", c]);
         }
         if let Some(ref t) = token_opt {
-            cmd.args(["--token", t]);
+            cmd.env("OIC_TOKEN", t);
         }
         cmd.args([
             "run",
@@ -3150,12 +3218,16 @@ fn handle_run_ping(
             "--interval",
             &interval_sec.to_string(),
             "--idle-exit",
-            &args.idle_exit.to_string(),
+            &idle_exit.to_string(),
             "--run",
             &run_id,
         ]);
         if let Some(ref pl) = args.plan {
             cmd.arg("--plan").arg(pl);
+        }
+        cmd.args(["--state", eff_state]);
+        if let Some(pid) = args.job_pid {
+            cmd.args(["--job-pid", &pid.to_string()]);
         }
         if let Some(ppid) = args.parent_pid {
             cmd.args(["--parent-pid", &ppid.to_string()]);
@@ -3176,7 +3248,7 @@ fn handle_run_ping(
                 "pidFile": pid_file,
                 "runId": run_id,
                 "intervalSec": interval_sec,
-                "idleExitSec": args.idle_exit,
+                "idleExitSec": idle_exit,
                 "initialPing": initial,
             }))?;
         } else if quiet {
@@ -3187,7 +3259,7 @@ fn handle_run_ping(
                 run_id,
                 pid,
                 interval_sec,
-                args.idle_exit,
+                idle_exit,
                 pid_file.display()
             );
             eprintln!("Stop manually anytime with `oic run ping --stop` (or `--stop --offline`).");
@@ -3201,31 +3273,61 @@ fn handle_run_ping(
         let interval_ms = (args.interval.clamp(10, 120) as i64) * 1000;
         let start_secs = now_epoch_secs();
         let mut last_activity_secs = start_secs.max(latest_workspace_activity_secs(ws_path_opt));
-        let mut first = true;
+        let managed = std::env::var("OIC_MANAGED_PING").ok().as_ref() == Some(&run_id);
+        if managed {
+            // The parent already pinged. Wait for it to publish the PID, and
+            // never attach to a PID recycled between validation and spawn.
+            let start = std::time::Instant::now();
+            while !config::owns_ping_pid(ws_path_opt, process::id()) {
+                if start.elapsed() > Duration::from_secs(2) {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            if identity != std::env::var("OIC_BOUND_START").ok() {
+                clear_ping_pid_if_matches(ws_path_opt, process::id());
+                return Ok(());
+            }
+        }
+        let mut first = !managed;
+        let mut last_direct_attempt = managed.then(std::time::Instant::now);
 
         loop {
-            if let Some(ppid) = args.parent_pid {
-                if !is_process_alive(ppid) {
+            if managed && !config::owns_ping_pid(ws_path_opt, process::id()) {
+                break;
+            }
+            if let Some(pid) = bound_pid {
+                if process_identity(pid) != identity {
                     break;
                 }
             }
-            if args.idle_exit > 0 {
+            if idle_exit > 0 {
                 let latest_fs = latest_workspace_activity_secs(ws_path_opt);
                 if latest_fs > last_activity_secs {
                     last_activity_secs = latest_fs;
                 }
                 let now_s = now_epoch_secs();
-                if now_s.saturating_sub(last_activity_secs) >= args.idle_exit {
+                if now_s.saturating_sub(last_activity_secs) >= idle_exit {
                     if !quiet {
                         eprintln!(
                             "[oic ping] workspace idle for >= {}s; exiting watcher cleanly.",
-                            args.idle_exit
+                            idle_exit
                         );
                     }
                     break;
                 }
             }
 
+            // Direct job and explicit non-workspace pings have no shared cache.
+            if presence_only || !matches_workspace {
+                if last_direct_attempt
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(interval_ms as u64))
+                {
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                last_direct_attempt = Some(std::time::Instant::now());
+            }
             let note_arg = if first { args.note.as_deref() } else { None };
             match send_one_ping(first, interval_ms, note_arg) {
                 Ok(Some(resp)) => {
@@ -3236,7 +3338,11 @@ fn handle_run_ping(
                             run_id,
                             resp.st,
                             resp.ttl,
-                            if resp.ph.is_empty() { "-" } else { resp.ph.as_str() }
+                            if resp.ph.is_empty() {
+                                "-"
+                            } else {
+                                resp.ph.as_str()
+                            }
                         );
                     }
                     if resp.st == "verified" || resp.st == "offline" {
@@ -3271,12 +3377,19 @@ fn handle_run_ping(
     } else if quiet {
         println!("{}", resp.st);
     } else {
+        if resp.waiting_for_user {
+            eprintln!("Waiting for confirmation. Resume with oic run ping --state resume");
+        }
         eprintln!(
             "Ping OK for {} (status={}, ttl={}s, planHash={})",
             run_id,
             resp.st,
             resp.ttl,
-            if resp.ph.is_empty() { "-" } else { resp.ph.as_str() }
+            if resp.ph.is_empty() {
+                "-"
+            } else {
+                resp.ph.as_str()
+            }
         );
     }
     Ok(())
