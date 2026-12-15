@@ -606,21 +606,26 @@ impl ApiClient {
         report_md: &str,
         metrics_json: &str,
         filenames: &[String],
+        run_id: Option<&str>,
     ) -> Result<(), OicError> {
         #[derive(Deserialize)]
         struct Resp {
             passed: bool,
         }
         let auth = self.auth_header()?;
+        let mut payload = json!({
+            "reportMd": report_md,
+            "metricsJson": metrics_json,
+            "filenames": filenames,
+        });
+        if let Some(rid) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["runId"] = json!(rid);
+        }
         let resp = self
             .http
             .post(self.url("/api/v1/reports/check"))
             .header("Authorization", auth)
-            .json(&json!({
-                "reportMd": report_md,
-                "metricsJson": metrics_json,
-                "filenames": filenames,
-            }))
+            .json(&payload)
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
         let r: Resp = Self::decode_response(resp)?;

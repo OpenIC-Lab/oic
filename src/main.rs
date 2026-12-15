@@ -272,6 +272,14 @@ fn start_run_and_init_workspace(
             if !attempt_is_solo && synced_plan.is_some() {
                 eprintln!("Synced Read-Only collective contract -> .oic/PLAN.readonly.md (`oic plan show`)");
             }
+            let has_mcp = ws_path
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|root| root.join(".mcp.json").is_file())
+                .unwrap_or(false);
+            if !has_mcp {
+                eprintln!("Keep this run online (30m timeout): run `oic agent setup --auto` (MCP) or `oic run ping --daemon` (use `--job-pid <PID>` for long EDA jobs).");
+            }
         }
     } else if !quiet {
         eprintln!(
@@ -1089,7 +1097,8 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     if attempt.waiting_for_user {
                         println!("Activity:     Waiting for confirmation (oic run ping --state resume)");
                     } else if attempt.is_online && attempt.last_job_ping_at > 0
-                        && (now_epoch_secs() as i64 * 1000 - attempt.last_job_ping_at) <= 600_000
+                        && (now_epoch_secs() as i64 * 1000 - attempt.last_job_ping_at)
+                            <= harness::AGENT_OFFLINE_TIMEOUT_MS
                     {
                         println!("Activity:     External job running");
                     }
@@ -1868,7 +1877,22 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                             .iter()
                             .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
                             .collect();
-                        api.remote_check_report(&bundle.report_md, &bundle.meta_raw, &names)?;
+                        api.remote_check_report(
+                            &bundle.report_md,
+                            &bundle.meta_raw,
+                            &names,
+                            active_run.as_deref(),
+                        )?;
+                    } else if active_run.is_some() {
+                        let _ = harness::sync_workspace_ping_if_due(
+                            &api,
+                            false,
+                            harness::AGENT_PING_INTERVAL_MS,
+                            None,
+                            None,
+                            None,
+                            false,
+                        );
                     }
                     if cli.format == OutputFormat::Json {
                         print_json(&serde_json::json!({
@@ -1901,14 +1925,31 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         return Err(OicError::Redaction(violations.len(), violations));
                     }
 
+                    let active_run = find_workspace_run().map(|(_, w)| w.run_id);
                     if remote {
                         let names: Vec<String> = waveform
                             .iter()
                             .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
                             .collect();
-                        api.remote_check_report(&report_md, &metrics_raw, &names)?;
+                        api.remote_check_report(
+                            &report_md,
+                            &metrics_raw,
+                            &names,
+                            active_run.as_deref(),
+                        )?;
                     } else {
                         api.emit_cli_event("oic_report_check_local", "/cli/report/check", None);
+                        if active_run.is_some() {
+                            let _ = harness::sync_workspace_ping_if_due(
+                                &api,
+                                false,
+                                harness::AGENT_PING_INTERVAL_MS,
+                                None,
+                                None,
+                                None,
+                                false,
+                            );
+                        }
                     }
 
                     if cli.format == OutputFormat::Json {
@@ -3235,6 +3276,20 @@ fn handle_run_ping(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Detach into its own process group so shell tool cleanup (`kill -pgid` / `SIGHUP`)
+            // does not kill the background heartbeat watcher when the invoking command exits.
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        }
 
         let child = cmd
             .spawn()

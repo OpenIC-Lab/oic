@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -505,12 +505,76 @@ mod watcher_tests {
         assert!(process_identity(0).is_none());
         assert!(process_identity(std::process::id()).is_none());
     }
+    #[test]
+    fn detects_nested_workspace_activity_and_ignores_oic_state_files() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "oic-ws-activity-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let oic_dir = root.join(".oic");
+        let nested_dir = root.join("sim").join("tran");
+        fs::create_dir_all(&oic_dir).unwrap();
+        fs::create_dir_all(&nested_dir).unwrap();
+
+        let now = SystemTime::now();
+        let old_ts = now - Duration::from_secs(3600);
+        let nested_ts = now - Duration::from_secs(60);
+        let plan_ts = now - Duration::from_secs(10);
+
+        let top_file = root.join("README.md");
+        fs::write(&top_file, "top").unwrap();
+        fs::File::options().write(true).open(&top_file).unwrap().set_modified(old_ts).unwrap();
+
+        let nested_file = nested_dir.join("out.log");
+        fs::write(&nested_file, "sim").unwrap();
+        fs::File::options().write(true).open(&nested_file).unwrap().set_modified(nested_ts).unwrap();
+
+        let state_file = oic_dir.join("current_run.json");
+        fs::write(&state_file, "{}").unwrap();
+        fs::File::options().write(true).open(&state_file).unwrap().set_modified(now).unwrap();
+
+        let pid_file = oic_dir.join("ping.pid");
+        fs::write(&pid_file, "12345\n").unwrap();
+        fs::File::options().write(true).open(&pid_file).unwrap().set_modified(now).unwrap();
+
+        // Set directory mtimes to old_ts so only nested_file carries nested_ts.
+        let _ = fs::File::open(&nested_dir).and_then(|f| f.set_modified(old_ts));
+        let _ = fs::File::open(root.join("sim")).and_then(|f| f.set_modified(old_ts));
+
+        let nested_secs = nested_ts.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now_secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let got_nested = latest_workspace_activity_secs(Some(&state_file));
+        assert!(
+            got_nested >= nested_secs && got_nested < now_secs,
+            "expected nested file mtime (~{nested_secs}) without being bumped to {now_secs} by .oic state files, got {got_nested}"
+        );
+
+        let plan_file = oic_dir.join("plan.json");
+        fs::write(&plan_file, "{\"v\":1,\"s\":[]}\n").unwrap();
+        fs::File::options().write(true).open(&plan_file).unwrap().set_modified(plan_ts).unwrap();
+        let plan_secs = plan_ts.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let got_plan = latest_workspace_activity_secs(Some(&state_file));
+        assert!(
+            got_plan >= plan_secs && got_plan < now_secs,
+            "expected .oic/plan.json mtime (~{plan_secs}), got {got_plan}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
-/// Returns the latest modification timestamp (epoch seconds) across workspace root entries
-/// and `.oic/plan.json` (skipping `.oic/current_run.json` & `.oic/ping.pid` which the ping
-/// daemon itself updates) so `--idle-exit` can detect genuine Agent work vs. a zombie watcher.
+/// Returns the latest modification timestamp (epoch seconds) across workspace files/subdirectories
+/// (bounded recursive scan) and `.oic/plan.json` (skipping `.oic/current_run.json` & `.oic/ping.pid`
+/// which the ping daemon itself updates) so `--idle-exit` detects genuine Agent/EDA work in nested
+/// directories (e.g. `sim/tran/`, `gallery-report/assets/`) without following symlinks or scanning
+/// unbounded trees.
 pub fn latest_workspace_activity_secs(ws_file: Option<&Path>) -> u64 {
+    const MAX_SCAN_DEPTH: usize = 6;
+    const MAX_SCAN_ENTRIES: usize = 2048;
+
     let oic_dir = match oic_dir_for_workspace(ws_file) {
         Ok(d) => d,
         Err(_) => return 0,
@@ -518,26 +582,61 @@ pub fn latest_workspace_activity_secs(ws_file: Option<&Path>) -> u64 {
     let workspace_root = oic_dir.parent().unwrap_or_else(|| Path::new("."));
     let mut latest: u64 = 0;
 
-    let mut check_meta = |p: &Path| {
-        if let Ok(meta) = fs::metadata(p) {
-            if let Ok(mod_time) = meta.modified() {
-                if let Ok(dur) = mod_time.duration_since(std::time::UNIX_EPOCH) {
-                    latest = latest.max(dur.as_secs());
-                }
+    let record_mtime = |meta: &fs::Metadata, latest: &mut u64| {
+        if let Ok(mod_time) = meta.modified() {
+            if let Ok(dur) = mod_time.duration_since(std::time::UNIX_EPOCH) {
+                *latest = (*latest).max(dur.as_secs());
             }
         }
     };
 
-    check_meta(&oic_dir.join("plan.json"));
-    if let Ok(entries) = fs::read_dir(workspace_root) {
-        for entry in entries.flatten().take(128) {
+    if let Ok(meta) = fs::symlink_metadata(oic_dir.join("plan.json")) {
+        if !meta.file_type().is_symlink() {
+            record_mtime(&meta, &mut latest);
+        }
+    }
+
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((workspace_root.to_path_buf(), 0));
+    let mut visited: usize = 0;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if visited >= MAX_SCAN_ENTRIES {
+                return latest;
+            }
+            visited += 1;
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                if matches!(name, ".oic" | ".git" | "node_modules" | "target") {
+                if matches!(
+                    name,
+                    ".oic"
+                        | ".git"
+                        | "node_modules"
+                        | "target"
+                        | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                        | "dist"
+                        | ".cache"
+                        | "build"
+                ) {
                     continue;
                 }
             }
-            check_meta(&path);
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            record_mtime(&meta, &mut latest);
+            if meta.is_dir() && depth < MAX_SCAN_DEPTH {
+                queue.push_back((path, depth + 1));
+            }
         }
     }
     latest

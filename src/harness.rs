@@ -23,6 +23,7 @@ use crate::models::{
 use crate::redact;
 
 pub const AGENT_PING_INTERVAL_MS: i64 = 30_000;
+pub const AGENT_OFFLINE_TIMEOUT_MS: i64 = 30 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -592,9 +593,9 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
      - `i`: short step ID (`p1..pN`), `t`: step title (<=64 chars), `st`: `w`=waiting | `r`=running | `d`=done | `b`=blocked | `x`=skipped.
      - `p`: optional 1..99 progress (omit when `w`/`d`/`x` to save bandwidth), `m`: optional desensitized short note (<=80 chars).
    - Update `.oic/plan.json` whenever a step changes and sync via `oic plan sync` (or MCP tool `oic_plan_sync`).
-3. **30s Liveness Heartbeat & 10-Min Offline Timeout**
-   - Runs without a ping for >10 minutes automatically turn **offline (gray)** on the web dashboard.
-   - MCP can ping periodically. PostToolUse hooks run only after a tool returns. A plain detached watcher can exit after 600 seconds of workspace inactivity.
+3. **30s Liveness Heartbeat & 30-Min Offline Timeout**
+   - Runs without a ping for >30 minutes automatically turn **offline (gray)** on the web dashboard.
+   - MCP can ping periodically. PostToolUse hooks run only after a tool returns. A plain detached watcher can exit after 1800 seconds of workspace inactivity.
    - For long jobs (simulation, synthesis, place and route, DRC, LVS, extraction, batch work), bind `oic run ping --daemon --job-pid <PID>` to the worker or foreground SSH client. For schedulers, verify the actual job is running before each `oic run ping --state job` (~30 s). Never bind to the short-lived submit command, idle shell or editor.
    - For a long session without MCP, use `oic run ping --daemon --parent-pid <AGENT_PID>` with a real Agent process. Use `oic run ping --stop --offline` on an intentional stop.
    - Before yielding for user input, send `oic run ping --state waiting` once. Only after confirmation use `oic run ping --state resume` and reattach a watcher if needed. Never advance the design stage for a pause. Use these states separately from plan sync.

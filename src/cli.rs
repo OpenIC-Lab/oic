@@ -27,8 +27,8 @@ pub struct PingArgs {
     /// Heartbeat interval in seconds for `--watch`/`--daemon` (`10..120`, default `30`)
     #[arg(long, default_value_t = 30)]
     pub interval: u64,
-    /// Auto-exit `--watch`/`--daemon` after N idle seconds with no workspace/plan changes (`0` disables, default `600`)
-    #[arg(long, default_value_t = 600)]
+    /// Auto-exit `--watch`/`--daemon` after N idle seconds with no workspace/plan changes (`0` disables, default `1800`)
+    #[arg(long, default_value_t = 1800)]
     pub idle_exit: u64,
     /// Bind a watcher to a local EDA job, batch worker or foreground SSH process.
     /// Its lifetime replaces the filesystem idle timer. Only a heartbeat leaves the host.
@@ -1155,7 +1155,7 @@ mod tests {
             "--interval",
             "30",
             "--idle-exit",
-            "600",
+            "1800",
         ])
         .expect("should parse oic run ping --watch");
         assert!(matches!(
@@ -1164,7 +1164,21 @@ mod tests {
                 action: RunCommands::Ping(PingArgs {
                     watch: true,
                     interval: 30,
-                    idle_exit: 600,
+                    idle_exit: 1800,
+                    ..
+                })
+            }
+        ));
+
+        let ping_daemon_default =
+            Cli::try_parse_from(["oic", "run", "ping", "--daemon"]).expect("should parse default daemon");
+        assert!(matches!(
+            ping_daemon_default.command,
+            Commands::Run {
+                action: RunCommands::Ping(PingArgs {
+                    daemon: true,
+                    interval: 30,
+                    idle_exit: 1800,
                     ..
                 })
             }
