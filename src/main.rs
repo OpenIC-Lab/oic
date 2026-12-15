@@ -232,6 +232,9 @@ fn start_run_and_init_workspace(
             last_poll_epoch_ms: 0,
             last_ping_epoch_ms: 0,
             last_plan_hash: String::new(),
+            waiting_for_user: attempt.waiting_for_user,
+            waiting_reason: String::new(),
+            waiting_since_ms: 0,
         })?;
 
         if let Some(ref plan) = synced_plan {
@@ -1687,7 +1690,8 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 plain,
                 min_interval_ms,
             } => {
-                let update_opt = harness::poll_and_sync_workspace(&api, min_interval_ms.max(0));
+                let update_opt =
+                    harness::poll_and_sync_workspace_from_tool_hook(&api, min_interval_ms.max(0));
                 if plain {
                     if let Some(text) = update_opt {
                         println!("{text}");
@@ -1703,6 +1707,15 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 } else {
                     println!("{{}}");
                 }
+            }
+
+            AgentCommands::HookEvent {
+                event,
+                note,
+                notify,
+            } => {
+                let _ = harness::handle_hook_event(&api, &event, note.as_deref(), notify);
+                println!("{{}}");
             }
         },
 
@@ -2654,6 +2667,12 @@ fn handle_run_ping(
                 if process_identity(pid) != identity {
                     break;
                 }
+            } else if matches_workspace {
+                if let Some((_, cur_ws)) = find_workspace_run() {
+                    if cur_ws.run_id == run_id && cur_ws.waiting_for_user {
+                        break;
+                    }
+                }
             }
             if idle_exit > 0 {
                 let latest_fs = latest_workspace_activity_secs(ws_path_opt);
@@ -2732,7 +2751,7 @@ fn handle_run_ping(
         println!("{}", resp.st);
     } else {
         if resp.waiting_for_user {
-            eprintln!("Waiting for confirmation. Resume with oic run ping --state resume");
+            eprintln!("Waiting for confirmation (1h grace window). Resume with oic run ping --state resume");
         }
         eprintln!(
             "Ping OK for {} (status={}, ttl={}s, planHash={})",

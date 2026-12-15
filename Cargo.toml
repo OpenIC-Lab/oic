@@ -1,6 +1,6 @@
 [package]
 name = "oic"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 description = "OpenIC-Lab CLI (oic) — Unix-style Agent hook & desensitized IC report workflow tool"
 license = "MIT"

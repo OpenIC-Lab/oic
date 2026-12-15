@@ -768,6 +768,19 @@ pub enum AgentCommands {
         #[arg(long, default_value_t = 1500)]
         min_interval_ms: i64,
     },
+
+    /// Report harness lifecycle wait/resume events (`Notification`, `PermissionRequest`, `Stop`, `UserPromptSubmit`)
+    HookEvent {
+        /// Lifecycle event name: `waiting`, `permission`, `notification`, `stop`, `resume`, `prompt`
+        #[arg(long)]
+        event: String,
+        /// Optional concise desensitized note describing why the Agent paused
+        #[arg(short = 'm', long)]
+        note: Option<String>,
+        /// Dispatch local desktop notification (macOS/Linux) and optional `OIC_NOTIFY_WEBHOOK` alert
+        #[arg(long)]
+        notify: bool,
+    },
 }
 
 #[cfg(test)]
@@ -1106,6 +1119,25 @@ mod tests {
         assert!(matches!(
             login_eph.command,
             Commands::Login { ephemeral: true, .. }
+        ));
+
+        let hook_ev = Cli::try_parse_from([
+            "oic",
+            "agent",
+            "hook-event",
+            "--event",
+            "permission",
+            "--notify",
+        ])
+        .expect("should parse oic agent hook-event");
+        assert!(matches!(
+            hook_ev.command,
+            Commands::Agent {
+                action: AgentCommands::HookEvent {
+                    notify: true,
+                    ..
+                }
+            }
         ));
     }
 }

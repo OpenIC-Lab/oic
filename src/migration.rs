@@ -90,6 +90,9 @@ pub fn migrate(
                 last_poll_epoch_ms: 0,
                 last_ping_epoch_ms: 0,
                 last_plan_hash: String::new(),
+                waiting_for_user: att.waiting_for_user,
+                waiting_reason: String::new(),
+                waiting_since_ms: 0,
             })?;
         }
     }

@@ -71,6 +71,12 @@ pub struct WorkspaceRunState {
     pub last_ping_epoch_ms: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_plan_hash: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting_for_user: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waiting_reason: String,
+    #[serde(default)]
+    pub waiting_since_ms: i64,
 }
 
 pub fn config_file_path() -> Result<PathBuf, OicError> {
