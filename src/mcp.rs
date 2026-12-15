@@ -23,7 +23,7 @@ use crate::harness::{
     poll_and_sync_workspace, sync_workspace_ping_if_due, AGENT_PING_INTERVAL_MS,
 };
 use crate::models::{
-    normalize_and_hash_plan, scan_compact_plan_redaction, CompactPlan, OicError,
+    normalize_and_hash_plan, plan_suffix, run_status, scan_compact_plan_redaction, CompactPlan, OicError,
 };
 use crate::redact;
 
@@ -424,8 +424,8 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 .push_hook(&run_id, stage, summary, None, None, None)
                 .map_err(|e| e.to_string())?;
             Ok(format!(
-                "Synced stage '{}' for {} ({}/{} merged)",
-                att.macro_stage, att.id, att.merged_count, att.total_processes
+                "Synced stage '{}' for {}{}",
+                att.macro_stage, att.id, plan_suffix(att.plan.as_ref())
             ))
         }
         "oic_run_ping" => {
@@ -512,16 +512,11 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 .map_err(|e| e.to_string())?;
             let _ = stop_ping_daemon(ws_pair.as_ref().map(|(p, _)| p.as_path()));
             Ok(format!(
-                "Completed run {} ({}/{} merged, status={}, sharedReport={})",
+                "Run {} · status={} · sharedReport={}{}",
                 att.id,
-                att.merged_count,
-                att.total_processes,
-                att.status,
-                if att.report_id.is_empty() {
-                    "pending"
-                } else {
-                    att.report_id.as_str()
-                }
+                run_status(&att.status),
+                if att.report_id.is_empty() { "pending" } else { att.report_id.as_str() },
+                plan_suffix(att.plan.as_ref())
             ))
         }
         "oic_report_init" => {
@@ -617,7 +612,7 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 None
             };
             if let Some(ref run_id) = matched_run_id {
-                let (rep, _) = api
+                let submission = api
                     .submit_report_full(
                         run_id,
                         &bundle.report_md,
@@ -631,11 +626,11 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                     )
                     .map_err(|e| e.to_string())?;
                 if let Some(server_login) =
-                    crate::gallery_pr::apply_server_mode_attribution(&mut bundle, &rep)
+                    crate::gallery_pr::apply_server_mode_attribution(&mut bundle, &submission.report)
                 {
                     bound_login = Some(server_login);
                 }
-                rep_opt = Some(rep);
+                rep_opt = Some(submission);
             }
             let gh_tok = crate::gallery_pr::discover_github_token(
                 args.get("githubToken").and_then(|v| v.as_str()),
@@ -651,12 +646,21 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 bound_login.as_deref(),
             )
             .map_err(|e| e.to_string())?;
-            if let Some(ref rep) = rep_opt {
-                let _ = api.attach_report_pr(&rep.id, &bundle.slug, &pr.pr_url, pr.pr_number);
-            }
-            let _ = stop_ping_daemon(ws_pair.as_ref().map(|(p, _)| p.as_path()));
+            let preview = if let Some(mut submission) = rep_opt {
+                if let Ok(linked) = api.attach_report_pr(
+                    &submission.report.id, &bundle.slug, &pr.pr_url, pr.pr_number,
+                ) {
+                    submission.report = linked;
+                }
+                let _ = stop_ping_daemon(ws_pair.as_ref().map(|(p, _)| p.as_path()));
+                submission.summary()
+            } else {
+                "No OpenIC preview submitted".to_string()
+            };
             Ok(format!(
-                "Published pending preview & opened PR #{} -> {}",
+                "{} · {} PR #{} -> {}",
+                preview,
+                if pr.updated_existing { "Updated" } else { "Opened" },
                 pr.pr_number, pr.pr_url
             ))
         }
@@ -815,7 +819,7 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                     .withdraw_report(&target_id, reason_arg)
                     .map_err(|e| e.to_string())?;
                 parts.push(format!(
-                    "Withdrew pending preview {} on {} (reverted {} run(s) to 4/5)",
+                    "Withdrew pending preview {} on {} (unlinked {} run(s))",
                     res.report.id,
                     res.report.paper_uid,
                     res.affected_run_ids.len()
@@ -966,7 +970,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "oic_run_hook",
-            "description": "Report a milestone hook (planned, designed, simulated, done, blocked).",
+            "description": "Optionally record a milestone. Use oic_plan_sync for actual execution progress.",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage", "summary"],
@@ -1016,7 +1020,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "oic_run_done",
-            "description": "Mark this Agent's assigned task/module complete (5/5) without uploading a duplicate report; automatically binds to the room's single shared report.",
+            "description": "Close this Agent's run and link the room's shared report. Sync actual steps first with oic_plan_sync. Run closure does not approve a report or complete plan steps.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1039,7 +1043,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "oic_report_pr",
-            "description": "Validate a filled openic-gallery template bundle directory, publish the pending online preview (syncing room peers to 5/5), and open/update a Pull Request on OpenIC-Lab/openic-gallery.",
+            "description": "Sync actual steps first with oic_plan_sync. Validate the bundle, submit the preview for review and open or update a gallery PR. Submission leaves plan steps unchanged.",
             "inputSchema": {
                 "type": "object",
                 "required": ["dir"],
@@ -1064,7 +1068,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "oic_report_withdraw",
-            "description": "Withdraw a pending online preview report (reverting linked run(s) back to 4/5 simulated) and/or close its linked GitHub Pull Request on OpenIC-Lab/openic-gallery (cleaning up temporary oic-report/* branch).",
+            "description": "Withdraw a pending online preview while preserving plan progress and/or close its linked GitHub Pull Request on OpenIC-Lab/openic-gallery (cleaning up temporary oic-report/* branch).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

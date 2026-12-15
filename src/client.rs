@@ -62,6 +62,36 @@ struct ApiErrorEnvelope {
     violations: Vec<Violation>,
 }
 
+// Project only the plan from the POST response. A workspace can point to
+// another run and older servers may omit the attempt or only send stage counts.
+#[derive(Deserialize)]
+struct SubmissionAttempt {
+    plan: Option<CompactPlan>,
+}
+
+#[derive(Deserialize)]
+pub struct ReportSubmission {
+    pub report: DesignReport,
+    #[serde(default)]
+    updated: bool,
+    attempt: Option<SubmissionAttempt>,
+}
+
+impl ReportSubmission {
+    pub fn summary(&self) -> String {
+        let action = if self.updated { "Updated" } else { "Submitted" };
+        let report = &self.report;
+        let mut msg = format!("{action} report {} (v{})", report.id, report.revision.max(1));
+        let review = report.review_status.trim();
+        if !review.is_empty() {
+            msg.push_str(&format!(" · review={review}"));
+        }
+        let plan = self.attempt.as_ref().and_then(|a| a.plan.as_ref());
+        msg.push_str(&crate::models::plan_suffix(plan));
+        msg
+    }
+}
+
 pub struct ApiClient {
     http: Client,
     pub base_url: String,
@@ -666,7 +696,7 @@ impl ApiClient {
         metrics_json: &str,
         waveforms: &[&Path],
         revision_note: Option<&str>,
-    ) -> Result<(DesignReport, bool), OicError> {
+    ) -> Result<ReportSubmission, OicError> {
         self.submit_report_full(
             run_id,
             report_md,
@@ -692,13 +722,7 @@ impl ApiClient {
         gallery_meta_json: Option<&str>,
         pr_url: Option<&str>,
         pr_number: Option<i32>,
-    ) -> Result<(DesignReport, bool), OicError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            report: DesignReport,
-            #[serde(default)]
-            updated: bool,
-        }
+    ) -> Result<ReportSubmission, OicError> {
         let auth = self.auth_header()?;
         let mut form = multipart::Form::new()
             .text("runId", run_id.to_string())
@@ -733,8 +757,7 @@ impl ApiClient {
             .multipart(form)
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
-        let r: Resp = Self::decode_response(resp)?;
-        Ok((r.report, r.updated))
+        Self::decode_response(resp)
     }
 
     pub fn attach_report_pr(
@@ -1040,6 +1063,52 @@ impl ApiClient {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn submission_payload() -> serde_json::Value {
+        json!({
+            "report": {
+                "id": "rep-test", "attemptId": "run-1", "paperUid": "test",
+                "authorHandle": "author", "harness": "test", "model": "test",
+                "achievedSpecs": [], "reportMd": "", "waveformUrls": [],
+                "disclaimerVersion": "1", "submittedAt": 1, "reviewStatus": "pending_pr"
+            }
+        })
+    }
+
+    #[test]
+    fn preview_shows_synced_plan_and_review_independently() {
+        let mut payload = submission_payload();
+        let mut steps = vec![json!({"t": "Verified", "st": "d"}); 11];
+        payload["attempt"] = json!({
+            "plan": {"s": steps}, "mergedCount": 5, "totalProcesses": 5, "status": "verified"
+        });
+        let posted: ReportSubmission = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(posted.summary(), "Submitted report rep-test (v1) · review=pending_pr · plan 11/11 done");
+
+        for (i, state) in ["b", "w", "r", "x"].iter().enumerate() {
+            steps[i]["st"] = json!(state);
+        }
+        payload["attempt"]["plan"]["s"] = json!(steps);
+        payload["updated"] = json!(true);
+        payload["report"]["reviewStatus"] = json!("approved");
+        let updated: ReportSubmission = serde_json::from_value(payload).unwrap();
+        assert_eq!(updated.summary(), "Updated report rep-test (v1) · review=approved · plan 7/11 done (1 skipped)");
+    }
+
+    #[test]
+    fn preview_never_invents_progress_from_legacy_stage_counts() {
+        let mut payload = submission_payload();
+        let expected = "Submitted report rep-test (v1) · review=pending_pr";
+        let missing: ReportSubmission = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(missing.summary(), expected);
+        for attempt in [json!({"mergedCount": 5, "totalProcesses": 5}), json!({"plan":{"s":[]}})] {
+            payload["attempt"] = attempt;
+            let submitted: ReportSubmission = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(submitted.summary(), expected);
+        }
+    }
+
     #[test]
     fn compares_semver_versions_for_outdated_cli_warning() {
         use crate::updater::is_newer_version;

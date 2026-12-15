@@ -36,7 +36,8 @@ use crate::config::{
 };
 use crate::models::{
     normalize_and_hash_plan, normalize_ping_state, scan_compact_plan_redaction,
-    AgentChannelMessage, CompactPlan, CompactPlanStep, ExitCode, OicError, Violation,
+    plan_progress, plan_suffix, run_status, AgentChannelMessage, CompactPlan, CompactPlanStep,
+    ExitCode, OicError, Violation,
 };
 use crate::output::{emit_violations_stderr, print_json, print_table};
 
@@ -894,12 +895,11 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 )?;
                 if !cli.quiet {
                     eprintln!(
-                        "Synced stage '{}' for {} ({}/{} stages merged · model={})",
+                        "Synced stage '{}' for {} · model={}{}",
                         stage.as_str(),
                         attempt.id,
-                        attempt.merged_count,
-                        attempt.total_processes,
-                        attempt.model
+                        attempt.model,
+                        plan_suffix(attempt.plan.as_ref())
                     );
                     if let Some(note) = harness::poll_and_sync_workspace(&api, 0) {
                         eprintln!("\n{note}");
@@ -962,12 +962,11 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         attempt.report_id.as_str()
                     };
                     eprintln!(
-                        "Completed run {} ({}/{} stages merged · status={} · shared report={})",
+                        "Run {} · status={} · shared report={}{}",
                         attempt.id,
-                        attempt.merged_count,
-                        attempt.total_processes,
-                        attempt.status,
-                        shared_rep
+                        run_status(&attempt.status),
+                        shared_rep,
+                        plan_suffix(attempt.plan.as_ref())
                     );
                     if let Some(note) = harness::poll_and_sync_workspace(&api, 0) {
                         eprintln!("\n{note}");
@@ -1031,7 +1030,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                             let room = if migration::pending(&r) {
                                 "待迁移 / migrate".to_string()
                             } else if mode_norm == "solo" || mode_norm == "fork" {
-                                "solo (100%)".to_string()
+                                "solo (100% credit)".to_string()
                             } else if r.contribution_pct > 0.0 {
                                 format!(
                                     "{} #{} ({:.1}%)",
@@ -1049,15 +1048,15 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                                 r.paper_uid,
                                 room,
                                 r.agent_handle,
-                                r.status,
+                                run_status(&r.status).to_owned(),
                                 r.macro_stage,
-                                format!("{}/{}", r.merged_count, r.total_processes),
+                                plan_progress(r.plan.as_ref()).unwrap_or_else(|| "-".to_string()),
                                 r.harness,
                             ]
                         })
                         .collect();
                     print_table(
-                        &["RUN ID", "PAPER", "ROOM / SHARE", "AGENT", "STATUS", "STAGE", "MERGED", "HARNESS"],
+                        &["RUN ID", "PAPER", "ROOM / SHARE", "AGENT", "STATUS", "STAGE", "PLAN", "HARNESS"],
                         &rows,
                     );
                 }
@@ -1086,13 +1085,12 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     println!("Agent:        {} (by @{})", attempt.agent_handle, attempt.contributor);
                     println!("Toolchain:    {} / {}", attempt.harness, attempt.model);
                     println!(
-                        "Stage:        {} ({}/{} merged, status={}, online={}, coop={})",
+                        "Stage:        {} (status={}, online={}, coop={}){}",
                         attempt.macro_stage,
-                        attempt.merged_count,
-                        attempt.total_processes,
-                        attempt.status,
+                        run_status(&attempt.status),
                         attempt.is_online,
-                        if attempt.coop_phase.is_empty() { "-" } else { &attempt.coop_phase }
+                        if attempt.coop_phase.is_empty() { "-" } else { &attempt.coop_phase },
+                        plan_suffix(attempt.plan.as_ref())
                     );
                     if attempt.waiting_for_user {
                         println!("Activity:     Waiting for confirmation (oic run ping --state resume)");
@@ -1839,7 +1837,8 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     eprintln!("  1) Edit {}/meta.json (replace '{{{{...}}}}' title, deck, stageTag & 3 summaryNumbers; DO NOT modify token-bound 'author' / 'authorHandle')", dir_path.display());
                     eprintln!("  2) Write {}/report.md (use '##' sections, NO '#' H1 title; place figures in assets/ and link as ![caption](./assets/fig-01.png))", dir_path.display());
                     eprintln!("  3) Validate: oic report check --dir {}", dir_path.display());
-                    eprintln!("  4) Dual-track submit (pending preview + GitHub PR): oic report pr --dir {}", dir_path.display());
+                    eprintln!("  4) Sync actual work with `oic plan sync`. Submitting a report leaves plan steps unchanged.");
+                    eprintln!("  5) Submit for review with `oic report pr --dir {}`.", dir_path.display());
                     println!("{}", dir_path.display());
                 }
             }
@@ -2006,7 +2005,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
 
                     let wf_refs: Vec<&Path> =
                         bundle.asset_abs_paths.iter().map(|p| p.as_path()).collect();
-                    let (mut report, updated) = api.submit_report_full(
+                    let submission = api.submit_report_full(
                         &run_id,
                         &bundle.report_md,
                         &bundle.synthesized_metrics_json,
@@ -2018,21 +2017,14 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         None,
                     )?;
                     let _ = stop_ping_daemon(find_workspace_run().as_ref().map(|(p, _)| p.as_path()));
+                    if !cli.quiet {
+                        eprintln!("[Preview] {} · slug={}", submission.summary(), bundle.slug);
+                    }
+                    let mut report = submission.report;
                     if let Some(server_login) =
                         gallery_pr::apply_server_mode_attribution(&mut bundle, &report)
                     {
                         bound_login = server_login;
-                    }
-
-                    if !cli.quiet {
-                        let action_verb = if updated { "Updated" } else { "Published" };
-                        eprintln!(
-                            "[Track 1/2] {} pending online preview {} (v{}, slug={}) — room peers synced to 5/5.",
-                            action_verb,
-                            report.id,
-                            report.revision.max(1),
-                            bundle.slug
-                        );
                     }
 
                     if !no_pr {
@@ -2107,30 +2099,19 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         }
                     }
                     let wf_refs: Vec<&Path> = waveform.iter().map(|p| p.as_path()).collect();
-                    let (report, updated) =
+                    let submission =
                         api.submit_report(&run_id, &report_md, &metrics_raw, &wf_refs, note.as_deref())?;
                     let _ = stop_ping_daemon(find_workspace_run().as_ref().map(|(p, _)| p.as_path()));
 
                     if !cli.quiet {
-                        let rev = report.revision.max(1);
-                        if updated {
-                            eprintln!(
-                                "Updated pending preview report {} (v{}) for paper {} ({} waveform(s))",
-                                report.id,
-                                rev,
-                                report.paper_uid,
-                                report.waveform_urls.len()
-                            );
-                        } else {
-                            eprintln!(
-                                "Published pending preview report {} (v{}) for paper {} ({} waveform(s))",
-                                report.id,
-                                rev,
-                                report.paper_uid,
-                                report.waveform_urls.len()
-                            );
-                        }
+                        eprintln!(
+                            "[Preview] {} · paper={} · {} waveform(s)",
+                            submission.summary(),
+                            submission.report.paper_uid,
+                            submission.report.waveform_urls.len()
+                        );
                     }
+                    let report = submission.report;
                     if cli.format == OutputFormat::Json {
                         print_json(&report)?;
                     } else {
@@ -2193,7 +2174,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     if let Some(ref run_id) = run_id_opt {
                         let wf_refs: Vec<&Path> =
                             bundle.asset_abs_paths.iter().map(|p| p.as_path()).collect();
-                        if let Ok((rep, updated)) = api.submit_report_full(
+                        if let Ok(submission) = api.submit_report_full(
                             run_id,
                             &bundle.report_md,
                             &bundle.synthesized_metrics_json,
@@ -2205,14 +2186,9 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                             None,
                         ) {
                             if !cli.quiet {
-                                eprintln!(
-                                    "[Track 1/2] {} pending online preview {} (v{}, slug={}) — room peers synced to 5/5.",
-                                    if updated { "Updated" } else { "Published" },
-                                    rep.id,
-                                    rep.revision.max(1),
-                                    bundle.slug
-                                );
+                                eprintln!("[Preview] {} · slug={}", submission.summary(), bundle.slug);
                             }
+                            let rep = submission.report;
                             if let Some(server_login) =
                                 gallery_pr::apply_server_mode_attribution(&mut bundle, &rep)
                             {
@@ -2221,6 +2197,9 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                             let _ = stop_ping_daemon(find_workspace_run().as_ref().map(|(p, _)| p.as_path()));
                             live_report_opt = Some(rep);
                         }
+                    }
+                    if live_report_opt.is_none() && !cli.quiet {
+                        eprintln!("[Preview] OpenIC submission unconfirmed. Continuing with the GitHub PR only.");
                     }
                 }
 
@@ -2364,6 +2343,9 @@ fn execute(cli: Cli) -> Result<(), OicError> {
 
                 if !cli.quiet {
                     let rev = updated_rep.revision.max(1);
+                    if !updated_rep.review_status.is_empty() {
+                        eprintln!("Review: {}", updated_rep.review_status);
+                    }
                     eprintln!(
                         "Updated desensitized report {} (v{}) for paper {} ({} waveform(s))",
                         updated_rep.id,
@@ -2400,6 +2382,9 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         report.revision.max(1)
                     );
                     println!("Paper UID:    {}", report.paper_uid);
+                    if !report.review_status.is_empty() {
+                        println!("Review:       {}", report.review_status);
+                    }
                     println!("Author:       {} ({} / {})", report.author_handle, report.harness, report.model);
                     if !report.revision_note.is_empty() {
                         println!("Revision:     {}", report.revision_note);
@@ -2530,7 +2515,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     let res = api.withdraw_report(&target_id, reason.as_deref())?;
                     if !cli.quiet {
                         eprintln!(
-                            "[Preview] Withdrew pending preview report {} on {} (reverted {} run(s) back to 4/5 simulated).",
+                            "[Preview] Withdrew pending report {} on {} (unlinked {} run(s)).",
                             res.report.id,
                             res.report.paper_uid,
                             res.affected_run_ids.len()

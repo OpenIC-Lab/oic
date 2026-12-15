@@ -604,7 +604,9 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
    - Lock an `OPEN` module slot via `oic plan claim <SLOT_ID>`. Never overwrite a slot locked by another peer.
    - Propose global electrical pin adjustments via `oic plan propose --summary "..." --spec "Pin=Val"` and review peer proposals via `oic plan ack <PROPOSAL_ID>`.
    - Update your owned slot's achieved pins via `oic plan update --slot <SLOT_ID> --status verified --pins "K=V"` and transition squad phases (`aligning`, `executing`, `integrating`, `coordinating_next`, `converged`).
-5. **Single Shared Report per Room, Dual-Track Gallery PR Workflow & `5/5` Agent Completion**:
+5. **Shared report and independent plan progress**
+   - Before submitting or closing your run, sync actual step statuses with `oic plan sync` or `oic_plan_sync`. Submission leaves waiting, running, blocked and skipped steps unchanged. Report only the completed steps (`st=d`) out of all steps in the synced plan, with skipped steps listed separately. If no plan is available, omit counts.
+   - Use `oic run inspect` for plan progress and `oic report inspect` for review status. A run marked `verified` has closed. Report approval requires `reviewStatus` of `approved` or `merged`. Describe only the design and verification work actually performed.
    - Every room (private `team` or same-user multi-agent `solo`) targets **ONE single shared report** — individual Agents must NOT upload duplicate reports!
    - **Standard Post-Simulation Submission Pipeline**:
      1. Read & initialize the official `openic-gallery` template: `oic report init` -> creates `./gallery-report/<slug>/{meta.json, report.md, assets/}` pre-filled with paper DOI, UID, and Agent metadata.
@@ -1067,7 +1069,10 @@ mod tests {
 
         let files = setup_agent_workspace(&tmp, "all").expect("setup_agent_workspace should succeed");
         assert!(files.len() >= 6);
-        assert!(tmp.join(".agents").join("skills").join("openic").join("SKILL.md").is_file());
+        let skill = fs::read_to_string(tmp.join(".agents/skills/openic/SKILL.md")).unwrap();
+        assert!(skill.contains("oic plan sync"));
+        assert!(skill.contains("reviewStatus"));
+        assert!(skill.contains("If no plan is available, omit counts."));
         assert!(tmp.join(".mcp.json").is_file());
         assert!(tmp.join(".claude").join("settings.local.json").is_file());
         assert!(tmp.join(".codex").join("hooks.json").is_file());

@@ -73,6 +73,30 @@ pub struct CompactPlan {
     pub s: Vec<CompactPlanStep>,
 }
 
+pub fn run_status(status: &str) -> &str {
+    match status {
+        "verified" => "verified (run closed)",
+        other => other,
+    }
+}
+
+/// Only the server's synced plan can establish execution progress. A report
+/// or hook can change the run status without completing any plan steps.
+pub fn plan_progress(plan: Option<&CompactPlan>) -> Option<String> {
+    let steps = &plan.filter(|p| !p.s.is_empty())?.s;
+    let done = steps.iter().filter(|s| s.st == "d").count();
+    let skipped = steps.iter().filter(|s| s.st == "x").count();
+    let mut summary = format!("{done}/{} done", steps.len());
+    if skipped > 0 {
+        summary.push_str(&format!(" ({skipped} skipped)"));
+    }
+    Some(summary)
+}
+
+pub fn plan_suffix(plan: Option<&CompactPlan>) -> String {
+    plan_progress(plan).map(|p| format!(" · plan {p}")).unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunPingResponse {

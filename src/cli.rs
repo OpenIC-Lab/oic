@@ -215,7 +215,7 @@ pub enum Commands {
         no_workspace: bool,
     },
 
-    /// Decentralized peer task planning, SWMR Read-Only module slot contracts (`S1..S4`), consensus proposals, and coordination phases
+    /// Create and sync your execution plan (SOLO or TEAM) and manage TEAM module contracts
     Plan {
         #[command(subcommand)]
         action: PlanCommands,
@@ -360,7 +360,7 @@ pub enum RunCommands {
         #[arg(long)]
         no_workspace: bool,
     },
-    /// Push a coarse-grained key-node hook status update (planned, designed, simulated, done, blocked)
+    /// Optionally record a milestone. Use `oic plan sync` to update execution progress
     Hook {
         #[arg(long, value_enum)]
         stage: HookStage,
@@ -382,7 +382,7 @@ pub enum RunCommands {
     },
     /// Send a compact liveness heartbeat (`30s`) and sync `.oic/plan.json` progress (supports `--watch`, `--daemon`, `--stop --offline`)
     Ping(PingArgs),
-    /// Mark this Agent's assigned task/module complete (5/5) without uploading a duplicate report (auto-links the room's shared report)
+    /// Close this run and link the shared report. Sync actual steps first with `oic plan sync`
     #[command(visible_alias = "complete", alias = "finish")]
     Done {
         /// Concise desensitized completion summary (pass `-` to read from stdin)
@@ -475,7 +475,7 @@ pub enum ReportCommands {
         #[arg(long)]
         remote: bool,
     },
-    /// Dual-track submission: publish pending online preview (5/5) AND open a Pull Request to `OpenIC-Lab/openic-gallery` when `--dir` is provided
+    /// Submit a report for review and optionally open a gallery PR. Sync plan steps first with `oic plan sync`
     Submit {
         /// Explicit run ID (defaults to .oic/current_run.json in current or parent directories)
         #[arg(long)]
@@ -505,7 +505,7 @@ pub enum ReportCommands {
         #[arg(long)]
         no_pr: bool,
     },
-    /// Validate a template bundle (`--dir`), publish/sync pending online preview, and open/update a Pull Request to `OpenIC-Lab/openic-gallery`
+    /// Submit a preview and open or update a gallery PR. Submission leaves plan steps unchanged
     #[command(visible_alias = "pull-request")]
     Pr {
         /// Path to standardized template report directory (`<dir>/{meta.json, report.md, assets/}`)
@@ -559,7 +559,7 @@ pub enum ReportCommands {
     Inspect {
         report_id: Option<String>,
     },
-    /// Withdraw a pending online preview report (reverting run to 4/5) and/or close its linked GitHub Pull Request
+    /// Withdraw a preview while preserving plan progress and/or close its linked GitHub PR
     #[command(visible_alias = "retract", alias = "delete", alias = "rm", alias = "cancel")]
     Withdraw {
         /// Target report ID (`rep-...`), gallery slug, or run ID (defaults to active workspace run's report)
