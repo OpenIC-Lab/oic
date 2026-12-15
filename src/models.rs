@@ -646,9 +646,20 @@ pub struct DesignReport {
     pub team_code: String,
     #[serde(default)]
     pub co_contributors: Vec<PlanContributorShare>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schematic_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub layout_url: String,
+    // Historical reports can still be inspected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub achieved_specs: Vec<PaperSpecMetric>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub report_md: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waveform_urls: Vec<String>,
+    #[serde(default)]
     pub disclaimer_version: String,
     #[serde(default)]
     pub revision: i32,
@@ -676,23 +687,6 @@ pub struct WithdrawReportResult {
     pub report: DesignReport,
     #[serde(default)]
     pub affected_run_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GalleryTemplateBundle {
-    pub slug: String,
-    pub note_number: String,
-    #[serde(default)]
-    pub gallery_repo: String,
-    #[serde(default)]
-    pub gallery_repo_url: String,
-    #[serde(default)]
-    pub meta: serde_json::Value,
-    pub meta_json: String,
-    pub report_md: String,
-    #[serde(default)]
-    pub pull_request_template_md: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

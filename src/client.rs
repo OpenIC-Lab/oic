@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -25,7 +24,7 @@ fn maybe_warn_outdated_cli(latest_header: Option<&str>) {
     );
 }
 
-use reqwest::blocking::{multipart, Client, RequestBuilder, Response};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -37,6 +36,7 @@ use crate::models::{
     TaskPeersSnapshot, TeamSquadInfo, UserProfile, Violation,
 };
 use crate::telemetry;
+use crate::report::ReportLinks;
 
 fn private_team(info: TeamSquadInfo) -> Result<TeamSquadInfo, OicError> {
     if info.is_public || info.track_mode != "team" || !info.squad_id.starts_with("sq-")
@@ -90,6 +90,27 @@ impl ReportSubmission {
         msg.push_str(&crate::models::plan_suffix(plan));
         msg
     }
+}
+
+fn validate_link_id(id: &str, prefix: &str) -> Result<(), OicError> {
+    if !id.starts_with(prefix) || id.len() <= prefix.len() || id.len() > 128
+        || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err(OicError::General("Invalid OpenIC run or report ID".into()));
+    }
+    Ok(())
+}
+
+// A submission may carry only the target run ID and the three explicit URLs.
+// The revision uses its report ID in the request path and replaces all URLs.
+fn report_link_payload(run: Option<&str>, links: &ReportLinks) -> Result<serde_json::Value, OicError> {
+    links.validate()?;
+    let mut payload = json!(links);
+    if let Some(id) = run {
+        validate_link_id(id, "run-")?;
+        payload["runId"] = json!(id);
+    }
+    Ok(payload)
 }
 
 pub struct ApiClient {
@@ -631,233 +652,27 @@ impl ApiClient {
         Self::decode_response(resp)
     }
 
-    pub fn remote_check_report(
-        &self,
-        report_md: &str,
-        metrics_json: &str,
-        filenames: &[String],
-        run_id: Option<&str>,
-    ) -> Result<(), OicError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            passed: bool,
-        }
-        let auth = self.auth_header()?;
-        let mut payload = json!({
-            "reportMd": report_md,
-            "metricsJson": metrics_json,
-            "filenames": filenames,
-        });
-        if let Some(rid) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
-            payload["runId"] = json!(rid);
-        }
-        let resp = self
-            .http
-            .post(self.url("/api/v1/reports/check"))
-            .header("Authorization", auth)
-            .json(&payload)
+    pub fn submit_report(&self, run_id: &str, links: &ReportLinks) -> Result<ReportSubmission, OicError> {
+        self.send_report_links(self.http.post(self.url("/api/v1/reports")), Some(run_id), links)
+    }
+
+    pub fn update_report(&self, report_id: &str, links: &ReportLinks) -> Result<ReportSubmission, OicError> {
+        validate_link_id(report_id, "rep-")?;
+        let request = self.http.patch(self.url(&format!("/api/v1/reports/{report_id}")));
+        self.send_report_links(request, None, links)
+    }
+
+    fn send_report_links(&self, request: RequestBuilder, run: Option<&str>, links: &ReportLinks) -> Result<ReportSubmission, OicError> {
+        let body = report_link_payload(run, links)?;
+        let response = request.header("Authorization", self.auth_header()?)
+            .json(&body)
             .send()
             .map_err(|e| OicError::Network(e.to_string()))?;
-        let r: Resp = Self::decode_response(resp)?;
-        if !r.passed {
-            return Err(OicError::Redaction(1, Vec::new()));
-        }
-        Ok(())
-    }
-
-    pub fn fetch_report_template(
-        &self,
-        paper_uid: Option<&str>,
-        run_id: Option<&str>,
-        slug: Option<&str>,
-    ) -> Result<crate::models::GalleryTemplateBundle, OicError> {
-        let auth = self.auth_header()?;
-        let mut req = self
-            .http
-            .get(self.url("/api/v1/reports/template"))
-            .header("Authorization", auth);
-        if let Some(p) = paper_uid.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.query(&[("paper", p)]);
-        }
-        if let Some(r) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.query(&[("run", r)]);
-        }
-        if let Some(s) = slug.map(str::trim).filter(|x| !x.is_empty()) {
-            req = req.query(&[("slug", s)]);
-        }
-        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
-        Self::decode_response(resp)
-    }
-
-    pub fn submit_report(
-        &self,
-        run_id: &str,
-        report_md: &str,
-        metrics_json: &str,
-        waveforms: &[&Path],
-        revision_note: Option<&str>,
-    ) -> Result<ReportSubmission, OicError> {
-        self.submit_report_full(
-            run_id,
-            report_md,
-            metrics_json,
-            waveforms,
-            revision_note,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn submit_report_full(
-        &self,
-        run_id: &str,
-        report_md: &str,
-        metrics_json: &str,
-        waveforms: &[&Path],
-        revision_note: Option<&str>,
-        gallery_slug: Option<&str>,
-        gallery_meta_json: Option<&str>,
-        pr_url: Option<&str>,
-        pr_number: Option<i32>,
-    ) -> Result<ReportSubmission, OicError> {
-        let auth = self.auth_header()?;
-        let mut form = multipart::Form::new()
-            .text("runId", run_id.to_string())
-            .text("reportMd", report_md.to_string())
-            .text("metricsJson", metrics_json.to_string());
-        if let Some(note) = revision_note.map(str::trim).filter(|s| !s.is_empty()) {
-            form = form.text("revisionNote", note.to_string());
-        }
-        if let Some(gs) = gallery_slug.map(str::trim).filter(|s| !s.is_empty()) {
-            form = form.text("gallerySlug", gs.to_string());
-        }
-        if let Some(gm) = gallery_meta_json.map(str::trim).filter(|s| !s.is_empty()) {
-            form = form.text("galleryMetaJson", gm.to_string());
-        }
-        if let Some(pu) = pr_url.map(str::trim).filter(|s| !s.is_empty()) {
-            form = form.text("prUrl", pu.to_string());
-        }
-        if let Some(pn) = pr_number.filter(|&n| n > 0) {
-            form = form.text("prNumber", pn.to_string());
-        }
-
-        for wf in waveforms {
-            form = form.file("waveforms", wf).map_err(|e| {
-                OicError::General(format!("failed attaching waveform {}: {e}", wf.display()))
-            })?;
-        }
-
-        let resp = self
-            .http
-            .post(self.url("/api/v1/reports"))
-            .header("Authorization", auth)
-            .multipart(form)
-            .send()
-            .map_err(|e| OicError::Network(e.to_string()))?;
-        Self::decode_response(resp)
-    }
-
-    pub fn attach_report_pr(
-        &self,
-        report_or_run_id: &str,
-        gallery_slug: &str,
-        pr_url: &str,
-        pr_number: i32,
-    ) -> Result<DesignReport, OicError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            report: DesignReport,
-        }
-        let auth = self.auth_header()?;
-        let resp = self
-            .http
-            .patch(self.url(&format!("/api/v1/reports/{report_or_run_id}")))
-            .header("Authorization", auth)
-            .json(&json!({
-                "gallerySlug": gallery_slug,
-                "prUrl": pr_url,
-                "prNumber": pr_number,
-            }))
-            .send()
-            .map_err(|e| OicError::Network(e.to_string()))?;
-        let r: Resp = Self::decode_response(resp)?;
-        Ok(r.report)
-    }
-
-    pub fn update_report(
-        &self,
-        report_or_run_id: &str,
-        report_md: Option<&str>,
-        metrics_json: Option<&str>,
-        waveforms: &[&Path],
-        waveform_mode: &str,
-        revision_note: Option<&str>,
-    ) -> Result<DesignReport, OicError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            report: DesignReport,
-        }
-        let auth = self.auth_header()?;
-        let target = report_or_run_id.trim();
-        if waveforms.is_empty() {
-            let mut payload = json!({});
-            if let Some(md) = report_md {
-                payload["reportMd"] = json!(md);
-            }
-            if let Some(mj) = metrics_json.map(str::trim).filter(|s| !s.is_empty()) {
-                payload["metricsJson"] = json!(mj);
-            }
-            if !waveform_mode.trim().is_empty() {
-                payload["waveformMode"] = json!(waveform_mode.trim());
-            }
-            if let Some(note) = revision_note.map(str::trim).filter(|s| !s.is_empty()) {
-                payload["revisionNote"] = json!(note);
-            }
-            let resp = self
-                .http
-                .patch(self.url(&format!("/api/v1/reports/{target}")))
-                .header("Authorization", auth)
-                .json(&payload)
-                .send()
-                .map_err(|e| OicError::Network(e.to_string()))?;
-            let r: Resp = Self::decode_response(resp)?;
-            return Ok(r.report);
-        }
-
-        let mut form = multipart::Form::new();
-        if let Some(md) = report_md {
-            form = form.text("reportMd", md.to_string());
-        }
-        if let Some(mj) = metrics_json.map(str::trim).filter(|s| !s.is_empty()) {
-            form = form.text("metricsJson", mj.to_string());
-        }
-        if !waveform_mode.trim().is_empty() {
-            form = form.text("waveformMode", waveform_mode.trim().to_string());
-        }
-        if let Some(note) = revision_note.map(str::trim).filter(|s| !s.is_empty()) {
-            form = form.text("revisionNote", note.to_string());
-        }
-        for wf in waveforms {
-            form = form.file("waveforms", wf).map_err(|e| {
-                OicError::General(format!("failed attaching waveform {}: {e}", wf.display()))
-            })?;
-        }
-
-        let resp = self
-            .http
-            .patch(self.url(&format!("/api/v1/reports/{target}")))
-            .header("Authorization", auth)
-            .multipart(form)
-            .send()
-            .map_err(|e| OicError::Network(e.to_string()))?;
-        let r: Resp = Self::decode_response(resp)?;
-        Ok(r.report)
+        Self::decode_response(response)
     }
 
     pub fn inspect_report(&self, report_id: &str) -> Result<DesignReport, OicError> {
+        validate_link_id(report_id, "")?;
         let auth = self.auth_header()?;
         let resp = self
             .http
@@ -875,6 +690,7 @@ impl ApiClient {
     ) -> Result<crate::models::WithdrawReportResult, OicError> {
         let auth = self.auth_header()?;
         let target = report_or_run_id.trim();
+        validate_link_id(target, "")?;
         let mut req = self
             .http
             .delete(self.url(&format!("/api/v1/reports/{target}")))
@@ -884,24 +700,6 @@ impl ApiClient {
         }
         let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
         Self::decode_response(resp)
-    }
-
-    pub fn clear_report_pr(&self, report_id: &str) -> Result<DesignReport, OicError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            report: DesignReport,
-        }
-        let auth = self.auth_header()?;
-        let target = report_id.trim();
-        let resp = self
-            .http
-            .patch(self.url(&format!("/api/v1/reports/{target}")))
-            .header("Authorization", auth)
-            .json(&json!({ "clearPr": true }))
-            .send()
-            .map_err(|e| OicError::Network(e.to_string()))?;
-        let r: Resp = Self::decode_response(resp)?;
-        Ok(r.report)
     }
 
     pub fn get_task_peers(&self, paper_uid: &str, run: Option<&str>) -> Result<TaskPeersSnapshot, OicError> {
@@ -1065,13 +863,28 @@ impl ApiClient {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sends_only_the_run_id_and_links() {
+        let url = "https://github.com/alice/vga/blob/0123456789abcdef0123456789abcdef01234567/report.md";
+        let links = ReportLinks {
+            source_url: url.into(),
+            schematic_url: Some(url.replace("report.md", "schematic.png")),
+            layout_url: None,
+        };
+        assert_eq!(report_link_payload(Some("run-test"), &links).unwrap(),
+            json!({"runId":"run-test", "sourceUrl":url, "schematicUrl":links.schematic_url}));
+        assert_eq!(report_link_payload(None, &links).unwrap(),
+            json!({"sourceUrl":url, "schematicUrl":links.schematic_url}));
+        assert!(report_link_payload(Some("run-test?extra"), &links).is_err());
+    }
+
     fn submission_payload() -> serde_json::Value {
         json!({
             "report": {
                 "id": "rep-test", "attemptId": "run-1", "paperUid": "test",
                 "authorHandle": "author", "harness": "test", "model": "test",
-                "achievedSpecs": [], "reportMd": "", "waveformUrls": [],
-                "disclaimerVersion": "1", "submittedAt": 1, "reviewStatus": "pending_pr"
+                "sourceUrl": "https://github.com/alice/vga/blob/0123456789abcdef0123456789abcdef01234567/report.md",
+                "disclaimerVersion": "1", "submittedAt": 1, "reviewStatus": "pending_review"
             }
         })
     }
@@ -1084,7 +897,7 @@ mod tests {
             "plan": {"s": steps}, "mergedCount": 5, "totalProcesses": 5, "status": "verified"
         });
         let posted: ReportSubmission = serde_json::from_value(payload.clone()).unwrap();
-        assert_eq!(posted.summary(), "Submitted report rep-test (v1) · review=pending_pr · plan 11/11 done");
+        assert_eq!(posted.summary(), "Submitted report rep-test (v1) · review=pending_review · plan 11/11 done");
 
         for (i, state) in ["b", "w", "r", "x"].iter().enumerate() {
             steps[i]["st"] = json!(state);
@@ -1099,7 +912,7 @@ mod tests {
     #[test]
     fn preview_never_invents_progress_from_legacy_stage_counts() {
         let mut payload = submission_payload();
-        let expected = "Submitted report rep-test (v1) · review=pending_pr";
+        let expected = "Submitted report rep-test (v1) · review=pending_review";
         let missing: ReportSubmission = serde_json::from_value(payload.clone()).unwrap();
         assert_eq!(missing.summary(), expected);
         for attempt in [json!({"mergedCount": 5, "totalProcesses": 5}), json!({"plan":{"s":[]}})] {

@@ -18,7 +18,7 @@ use crate::config::{
     find_workspace_run, render_readonly_plan_markdown, stop_ping_daemon,
     write_readonly_plan_markdown, write_workspace_plan,
 };
-use crate::gallery_pr;
+use crate::report::{self, ReportLinks};
 use crate::harness::{
     poll_and_sync_workspace, sync_workspace_ping_if_due, AGENT_PING_INTERVAL_MS,
 };
@@ -273,6 +273,16 @@ fn handle_rpc_request(
             "error": { "code": -32601, "message": format!("Method not found: {method}") }
         }),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LinkInput {
+    run_id: Option<String>,
+    report_id: Option<String>,
+    source_url: String,
+    schematic_url: Option<String>,
+    layout_url: Option<String>,
 }
 
 fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String, String> {
@@ -531,306 +541,57 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                 .and_then(|v| v.as_str())
                 .map(std::path::PathBuf::from);
             let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-            let (dir_path, tpl) = crate::gallery_pr::init_template_directory(
-                api,
-                paper.as_deref(),
-                default_run.as_deref(),
-                slug,
-                out_dir.as_deref(),
-                force,
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(format!(
-                "Initialized openic-gallery template #{} at {}",
-                tpl.note_number,
-                dir_path.display()
-            ))
-        }
-        "oic_report_pr" => {
-            let dir_str = args
-                .get("dir")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "dir is required (path to <slug> template directory)".to_string())?;
-            let dir_path = std::path::PathBuf::from(dir_str);
-            let _ = crate::gallery_pr::prebind_raw_bundle_dir_author(
-                &dir_path,
-                api,
-                default_run.as_deref(),
-            );
-            let (mut bundle, violations) =
-                crate::gallery_pr::validate_bundle_dir(&dir_path).map_err(|e| e.to_string())?;
-            if !violations.is_empty() {
-                return Err(format!(
-                    "Desensitization blocked sensitive content: {}",
-                    violations[0].message
-                ));
-            }
-            let mut bound_login = crate::gallery_pr::enforce_token_bound_bundle_author(
-                api,
-                &mut bundle,
-                default_run.as_deref(),
-            )
-            .ok();
-            let wf_refs: Vec<&std::path::Path> =
-                bundle.asset_abs_paths.iter().map(|p| p.as_path()).collect();
-            let mut rep_opt = None;
-            let matched_run_id: Option<String> = if let Some(ref run_id) = default_run {
-                match api.inspect_run(run_id) {
-                    Ok(att) if att.paper_uid.eq_ignore_ascii_case(&bundle.paper_uid) => {
-                        Some(run_id.clone())
-                    }
-                    Ok(att) => {
-                        // Workspace run points to a different paper; auto-match user's own run on bundle.paper_uid instead of cross-binding!
-                        if let Ok(mut runs) = api.list_runs(Some(&bundle.paper_uid), true) {
-                            runs.retain(|r| r.paper_uid.eq_ignore_ascii_case(&bundle.paper_uid));
-                            runs.sort_by(|a, b| {
-                                let a_has_rep = !a.report_id.trim().is_empty();
-                                let b_has_rep = !b.report_id.trim().is_empty();
-                                b_has_rep
-                                    .cmp(&a_has_rep)
-                                    .then_with(|| b.started_at.cmp(&a.started_at))
-                            });
-                            if let Some(m) = runs.first() {
-                                Some(m.id.clone())
-                            } else {
-                                return Err(format!(
-                                    "Cross-paper mismatch: active workspace run {} belongs to {}, but report meta.json paperUid is {}",
-                                    run_id, att.paper_uid, bundle.paper_uid
-                                ));
-                            }
-                        } else {
-                            return Err(format!(
-                                "Cross-paper mismatch: active workspace run {} belongs to {}, but report meta.json paperUid is {}",
-                                run_id, att.paper_uid, bundle.paper_uid
-                            ));
-                        }
-                    }
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
-            if let Some(ref run_id) = matched_run_id {
-                let submission = api
-                    .submit_report_full(
-                        run_id,
-                        &bundle.report_md,
-                        &bundle.synthesized_metrics_json,
-                        &wf_refs,
-                        None,
-                        Some(&bundle.slug),
-                        Some(&bundle.meta_raw),
-                        None,
-                        None,
-                    )
-                    .map_err(|e| e.to_string())?;
-                if let Some(server_login) =
-                    crate::gallery_pr::apply_server_mode_attribution(&mut bundle, &submission.report)
-                {
-                    bound_login = Some(server_login);
-                }
-                rep_opt = Some(submission);
-            }
-            let gh_tok = crate::gallery_pr::discover_github_token(
-                args.get("githubToken").and_then(|v| v.as_str()),
-            )
-            .ok_or_else(|| {
-                "GitHub token required (`githubToken`, `GITHUB_TOKEN`, or `gh auth login`)"
-                    .to_string()
-            })?;
-            let pr = crate::gallery_pr::submit_github_pull_request(
-                &bundle,
-                &gh_tok,
-                None,
-                bound_login.as_deref(),
-            )
-            .map_err(|e| e.to_string())?;
-            let preview = if let Some(mut submission) = rep_opt {
-                if let Ok(linked) = api.attach_report_pr(
-                    &submission.report.id, &bundle.slug, &pr.pr_url, pr.pr_number,
-                ) {
-                    submission.report = linked;
-                }
-                let _ = stop_ping_daemon(ws_pair.as_ref().map(|(p, _)| p.as_path()));
-                submission.summary()
-            } else {
-                "No OpenIC preview submitted".to_string()
-            };
-            Ok(format!(
-                "{} · {} PR #{} -> {}",
-                preview,
-                if pr.updated_existing { "Updated" } else { "Opened" },
-                pr.pr_number, pr.pr_url
-            ))
-        }
-        "oic_report_update" => {
-            let target_id = args
-                .get("reportId")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or(default_run)
-                .ok_or_else(|| "reportId or active workspace run required".to_string())?;
-            let report_md = args
-                .get("reportMd")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty());
-            let metrics_json = args
-                .get("metricsJson")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty());
-            let revision_note = args
-                .get("revisionNote")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty());
-            if let Some(md) = report_md {
-                check_clean(md)?;
-            }
-            if let Some(mj) = metrics_json {
-                check_clean(mj)?;
-            }
-            if let Some(note) = revision_note {
-                check_clean(note)?;
-            }
-            let rep = api
-                .update_report(
-                    &target_id,
-                    report_md,
-                    metrics_json,
-                    &[],
-                    "preserve",
-                    revision_note,
-                )
+            let dir = report::init_directory(paper.as_deref(), slug, out_dir.as_deref(), force)
                 .map_err(|e| e.to_string())?;
             Ok(format!(
-                "Updated report {} to v{} on {} ({} waveforms preserved)",
-                rep.id,
-                rep.revision.max(1),
-                rep.paper_uid,
-                rep.waveform_urls.len()
+                "Created {} locally. Check the report and verify publication rights before publishing in your own repository.",
+                dir.join("report.md").display()
             ))
         }
+        "oic_report_pr" => Err(
+            "Gallery PRs are retired. Publish reviewed files in your own public GitHub repository, then use oic_report_submit with sourceUrl.".into()
+        ),
+        "oic_report_submit" | "oic_report_update" => {
+            let input: LinkInput = serde_json::from_value(args.clone())
+                .map_err(|_| "Supply a public GitHub permalink in sourceUrl, optional design URLs and the target ID only.".to_string())?;
+            let links = ReportLinks {
+                source_url: input.source_url,
+                schematic_url: input.schematic_url,
+                layout_url: input.layout_url,
+            };
+            if name == "oic_report_update" {
+                if input.run_id.is_some() {
+                    return Err("Use reportId for revisions".into());
+                }
+                let report_id = input.report_id.ok_or("reportId required")?;
+                let posted = api.update_report(&report_id, &links).map_err(|e| e.to_string())?;
+                return Ok(posted.summary());
+            }
+            if input.report_id.is_some() {
+                return Err("Use oic_report_update to revise a report".into());
+            }
+            let id = input.run_id.or(default_run).ok_or("runId or an active workspace required")?;
+            let posted = api.submit_report(&id, &links).map_err(|e| e.to_string())?;
+            if let Some((path, _)) = ws_pair.as_ref().filter(|(_, ws)| ws.run_id == id) {
+                let _ = stop_ping_daemon(Some(path.as_path()));
+            }
+            Ok(posted.summary())
+        }
         "oic_report_withdraw" => {
-            let report_arg = args
-                .get("reportId")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or(default_run);
-            let pr_arg = args
-                .get("pr")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let repo_arg = args
-                .get("repo")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(gallery_pr::DEFAULT_GALLERY_REPO);
-            let reason_arg = args
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let keep_pr = args
-                .get("keepPr")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let pr_only = args
-                .get("prOnly")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let keep_branch = args
-                .get("keepBranch")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let gh_arg = args
-                .get("githubToken")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            if let Some(r) = reason_arg {
-                check_clean(r)?;
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Withdrawal {
+                report_id: Option<String>,
+                reason: Option<String>,
             }
-
-            let inspected = if let Some(ref target) = report_arg {
-                api.inspect_report(target).ok()
-            } else {
-                None
-            };
-
-            let resolved_pr: Option<(String, i32)> = if let Some(pr_ref) = pr_arg {
-                Some(gallery_pr::parse_pr_ref(pr_ref, repo_arg).map_err(|e| e.to_string())?)
-            } else if let Some(ref rep) = inspected {
-                if !rep.pr_url.trim().is_empty() {
-                    gallery_pr::parse_pr_ref(&rep.pr_url, repo_arg).ok()
-                } else if rep.pr_number > 0 {
-                    Some((repo_arg.to_string(), rep.pr_number))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let mut parts: Vec<String> = Vec::new();
-            if !keep_pr {
-                if let Some((pr_repo, pr_num)) = resolved_pr {
-                    let gh_tok = gallery_pr::discover_github_token(gh_arg).ok_or_else(|| {
-                        format!(
-                            "GitHub token required to close PR #{pr_num} on {pr_repo} (set GITHUB_TOKEN, run `gh auth login`, or set keepPr=true)"
-                        )
-                    })?;
-                    let closed = gallery_pr::close_github_pull_request(
-                        Some(&pr_repo),
-                        pr_num,
-                        &gh_tok,
-                        reason_arg,
-                        !keep_branch,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    parts.push(format!(
-                        "Closed PR #{} ({}){}",
-                        closed.pr_number,
-                        closed.pr_url,
-                        if closed.branch_deleted {
-                            format!(" & deleted branch {}", closed.deleted_branch)
-                        } else {
-                            String::new()
-                        }
-                    ));
-                } else if pr_only {
-                    return Err("No Pull Request found to close (provide `pr` number/URL)".to_string());
-                }
+            let input: Withdrawal = serde_json::from_value(args.clone())
+                .map_err(|_| "Only reportId and reason are accepted. GitHub operations are unavailable.".to_string())?;
+            if let Some(reason) = &input.reason {
+                check_clean(reason)?;
             }
-
-            if !pr_only {
-                let target_id = inspected
-                    .as_ref()
-                    .map(|r| r.id.clone())
-                    .or(report_arg)
-                    .ok_or_else(|| "reportId or active workspace run required".to_string())?;
-                let res = api
-                    .withdraw_report(&target_id, reason_arg)
-                    .map_err(|e| e.to_string())?;
-                parts.push(format!(
-                    "Withdrew pending preview {} on {} (unlinked {} run(s))",
-                    res.report.id,
-                    res.report.paper_uid,
-                    res.affected_run_ids.len()
-                ));
-            } else if let Some(ref rep) = inspected {
-                if api.clear_report_pr(&rep.id).is_ok() {
-                    parts.push(format!("Detached closed PR from online preview {}", rep.id));
-                }
-            }
-
-            Ok(parts.join("; "))
+            let id = input.report_id.or(default_run).ok_or("reportId or an active workspace required")?;
+            let result = api.withdraw_report(&id, input.reason.as_deref()).map_err(|e| e.to_string())?;
+            Ok(format!("Withdrew {} from OpenIC. GitHub files are unchanged.", result.report.id))
         }
         "oic_cli_version" => {
             let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1030,7 +791,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "oic_report_init",
-            "description": "Initialize a local report bundle directory (<out>/<slug>/{meta.json, report.md, assets/}) from the official OpenIC-Lab/openic-gallery template pre-filled with challenge & run metadata.",
+            "description": "Create a local Markdown draft (<out>/<slug>/report.md) and assets/ directory. This does not publish files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1042,43 +803,44 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "oic_report_pr",
-            "description": "Sync actual steps first with oic_plan_sync. Validate the bundle, submit the preview for review and open or update a gallery PR. Submission leaves plan steps unchanged.",
+            "name": "oic_report_submit",
+            "description": "Register published links in the user’s own GitHub repository for OpenIC review. Sync actual plan steps first. No files or GitHub credentials are accepted.",
             "inputSchema": {
                 "type": "object",
-                "required": ["dir"],
+                "additionalProperties": false,
+                "required": ["sourceUrl"],
                 "properties": {
-                    "dir": { "type": "string", "description": "Path to <slug> directory containing meta.json, report.md, and assets/" },
-                    "githubToken": { "type": "string", "description": "Optional GitHub token (auto-detects GITHUB_TOKEN / gh auth token if omitted)" }
+                    "runId": { "type": "string", "description": "Defaults to the active workspace run" },
+                    "sourceUrl": { "type": "string", "description": "Public https://github.com/<login>/<repo>/blob/<40 lowercase hex SHA>/...md permalink" },
+                    "schematicUrl": { "type": "string", "description": "Optional schematic blob or tree link at the same repository and commit" },
+                    "layoutUrl": { "type": "string", "description": "Optional layout blob or tree link at the same repository and commit" }
                 }
             }
         },
         {
             "name": "oic_report_update",
-            "description": "Revise/update an already-submitted desensitized Markdown design report or quantitative metricsJson while preserving its report permalink and existing waveform figures.",
+            "description": "The publisher replaces all links for a report. Omitted design links are removed. Changed links require fresh review.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
+                "required": ["reportId", "sourceUrl"],
                 "properties": {
-                    "reportId": { "type": "string", "description": "Optional report ID (rep-...) or run ID; defaults to active workspace run" },
-                    "reportMd": { "type": "string", "description": "Updated desensitized Markdown report content" },
-                    "metricsJson": { "type": "string", "description": "Optional updated metrics JSON string" },
-                    "revisionNote": { "type": "string", "description": "Concise summary of what was revised" }
+                    "reportId": { "type": "string", "description": "OpenIC report ID (rep-...)" },
+                    "sourceUrl": { "type": "string", "description": "Public GitHub Markdown permalink pinned to a full commit SHA" },
+                    "schematicUrl": { "type": "string", "description": "Optional schematic URL at the same repository and commit" },
+                    "layoutUrl": { "type": "string", "description": "Optional layout URL at the same repository and commit" }
                 }
             }
         },
         {
             "name": "oic_report_withdraw",
-            "description": "Withdraw a pending online preview while preserving plan progress and/or close its linked GitHub Pull Request on OpenIC-Lab/openic-gallery (cleaning up temporary oic-report/* branch).",
+            "description": "Withdraw from OpenIC only. The repository files and synced plan remain unchanged.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "reportId": { "type": "string", "description": "Optional report ID (rep-...), gallery slug, or run ID; defaults to active workspace run" },
-                    "pr": { "type": "string", "description": "Optional explicit GitHub PR number, #number, or full URL" },
-                    "reason": { "type": "string", "description": "Optional concise withdrawal reason" },
-                    "keepPr": { "type": "boolean", "description": "If true, withdraw only the OpenIC online preview and keep the GitHub PR open" },
-                    "prOnly": { "type": "boolean", "description": "If true, close only the GitHub PR and detach its link while keeping the online preview" },
-                    "keepBranch": { "type": "boolean", "description": "If true, keep the temporary oic-report/* head branch on GitHub" },
-                    "githubToken": { "type": "string", "description": "Optional GitHub token (auto-detects GITHUB_TOKEN / gh auth token if omitted)" }
+                    "reportId": { "type": "string", "description": "OpenIC report ID or run ID. Defaults to the active workspace run" },
+                    "reason": { "type": "string", "description": "Optional concise withdrawal reason" }
                 }
             }
         },
@@ -1093,4 +855,22 @@ fn mcp_tool_definitions() -> Value {
             }
         }
     ])
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn link_tools_reject_legacy_upload_and_pr_arguments() {
+        let tools = mcp_tool_definitions();
+        let defs = tools.as_array().unwrap();
+        assert!(defs.iter().any(|v| v["name"] == "oic_report_submit"));
+        assert!(!defs.iter().any(|v| v["name"] == "oic_report_pr"));
+        for field in ["reportMd", "dir", "githubToken", "metricsJson", "waveformUrls"] {
+            let mut arg = json!({"sourceUrl":"https://github.com/a/b/blob/main/report.md"});
+            arg[field] = json!("redacted");
+            assert!(serde_json::from_value::<LinkInput>(arg).is_err());
+        }
+    }
 }

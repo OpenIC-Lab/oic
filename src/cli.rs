@@ -237,7 +237,7 @@ pub enum Commands {
         poll_sec: u64,
     },
 
-    /// Pre-check desensitization locally, submit final Markdown design report & waveforms, or revise an existing manuscript
+    /// Check a report locally or register links to your own public GitHub repository
     Report {
         #[command(subcommand)]
         action: ReportCommands,
@@ -438,7 +438,7 @@ pub enum RunCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum ReportCommands {
-    /// Initialize a standardized report bundle (`<out>/<slug>/{meta.json, report.md, assets/}`) from the official `openic-gallery` template
+    /// Create a local Markdown report and an assets directory
     #[command(visible_alias = "template")]
     Init {
         /// Paper UID (defaults to active `.oic/current_run.json` paper)
@@ -453,142 +453,68 @@ pub enum ReportCommands {
         /// Output parent directory (creates `<out>/<slug>/`, default `./gallery-report`)
         #[arg(short = 'o', long, visible_alias = "dir")]
         out: Option<PathBuf>,
-        /// Overwrite existing `meta.json` / `report.md` if directory already exists
+        /// Overwrite an existing report.md
         #[arg(long)]
         force: bool,
     },
-    /// Validate a template report directory (`--dir`) against `openic-gallery` CI rules & NDA redaction, or check standalone `--md`
+    /// Check local Markdown and filenames. Files stay on this computer
     Check {
-        /// Path to standardized template report directory (`<dir>/{meta.json, report.md, assets/}`)
-        #[arg(long)]
+        /// Directory containing report.md and optionally assets/ and legacy meta.json
+        #[arg(long, conflicts_with_all = ["md","metrics","waveform"])]
         dir: Option<PathBuf>,
-        /// Path to Markdown design report (pass `-` to read from stdin; optional when `--dir` is used)
+        /// Markdown file, or - for stdin
         #[arg(long)]
         md: Option<String>,
-        /// Optional path to metrics.json
+        /// Optional metrics JSON to scan locally
         #[arg(long)]
         metrics: Option<PathBuf>,
-        /// Optional waveform image paths (.png/.jpg/.jpeg/.webp/.svg)
+        /// Optional figure filenames to scan locally
         #[arg(long)]
         waveform: Vec<PathBuf>,
-        /// Also verify against remote server `/api/v1/reports/check`
-        #[arg(long)]
+        #[arg(long, hide = true)]
         remote: bool,
     },
-    /// Submit a report for review and optionally open a gallery PR. Sync plan steps first with `oic plan sync`
+    /// Submit your GitHub links for review. First sync the real steps with oic plan sync
     Submit {
-        /// Explicit run ID (defaults to .oic/current_run.json in current or parent directories)
+        /// Run ID (defaults to active workspace)
         #[arg(long)]
         run: Option<String>,
-        /// Path to standardized template report directory (`<dir>/{meta.json, report.md, assets/}`)
+        #[command(flatten)]
+        links: crate::report::ReportLinks,
+    },
+    /// Report PRs have been retired. Use oic report submit --url <permalink>
+    #[command(hide = true, alias = "pull-request")]
+    Pr {
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Path to Markdown design report (pass `-` to read from stdin; optional when `--dir` is used)
-        #[arg(long)]
-        md: Option<String>,
-        /// Optional path to metrics.json
-        #[arg(long)]
-        metrics: Option<PathBuf>,
-        /// Waveform image file paths (.png/.jpg/.jpeg/.webp/.svg)
-        #[arg(long)]
-        waveform: Vec<PathBuf>,
-        /// Optional concise revision note when updating an existing submission
-        #[arg(long)]
-        note: Option<String>,
-        /// GitHub Personal Access Token for opening Pull Request on `openic-gallery` (auto-detects `$GITHUB_TOKEN` / `$GH_TOKEN` / `gh auth token`)
-        #[arg(long, env = "OIC_GITHUB_TOKEN")]
-        github_token: Option<String>,
-        /// Target GitHub gallery repository (`owner/repo`)
-        #[arg(long, default_value = "OpenIC-Lab/openic-gallery")]
-        gallery_repo: String,
-        /// Only publish pending online preview on OpenIC without opening a GitHub Pull Request yet
-        #[arg(long)]
-        no_pr: bool,
-    },
-    /// Submit a preview and open or update a gallery PR. Submission leaves plan steps unchanged
-    #[command(visible_alias = "pull-request")]
-    Pr {
-        /// Path to standardized template report directory (`<dir>/{meta.json, report.md, assets/}`)
-        #[arg(long)]
-        dir: PathBuf,
-        /// Explicit run ID (defaults to `.oic/current_run.json` in current or parent directories)
         #[arg(long)]
         run: Option<String>,
-        /// GitHub Personal Access Token (auto-detects `$GITHUB_TOKEN` / `$GH_TOKEN` / `gh auth token`)
-        #[arg(long, env = "OIC_GITHUB_TOKEN")]
-        github_token: Option<String>,
-        /// Target GitHub gallery repository (`owner/repo`)
-        #[arg(long, default_value = "OpenIC-Lab/openic-gallery")]
-        repo: String,
-        /// Optional concise revision note
-        #[arg(long)]
-        note: Option<String>,
-        /// Only open/update the GitHub Pull Request without syncing the live preview to OpenIC server
-        #[arg(long)]
-        pr_only: bool,
     },
-    /// Revise/update an already-submitted design report (Markdown, metrics, or waveforms) while preserving existing assets & permalink
+    /// Replace all links. Omit a design URL to remove it. Changes require a fresh review
     #[command(visible_alias = "edit", alias = "revise")]
     Update {
-        /// Target report ID (`rep-...`) to update (defaults to the report of `--run` or active `.oic/current_run.json`)
+        /// OpenIC report ID (rep-...)
         #[arg(long)]
-        report: Option<String>,
-        /// Explicit run ID (defaults to `.oic/current_run.json` in current or parent directories)
-        #[arg(long)]
-        run: Option<String>,
-        /// Optional path to updated Markdown design report (pass `-` to read from stdin; omit to keep existing Markdown)
-        #[arg(long)]
-        md: Option<String>,
-        /// Optional path to updated metrics.json (omit to keep existing achieved metrics)
-        #[arg(long)]
-        metrics: Option<PathBuf>,
-        /// Optional waveform image file paths (.png/.jpg/.jpeg/.webp/.svg)
-        #[arg(long)]
-        waveform: Vec<PathBuf>,
-        /// Append new `--waveform` images to existing report figures instead of replacing them
-        #[arg(long)]
-        append_waveforms: bool,
-        /// Clear all previously attached waveform images from the report
-        #[arg(long, conflicts_with = "append_waveforms")]
-        clear_waveforms: bool,
-        /// Optional concise revision note (e.g. `"补充 125C 工艺角仿真说明"`)
-        #[arg(long)]
-        note: Option<String>,
+        report: String,
+        #[command(flatten)]
+        links: crate::report::ReportLinks,
     },
     /// Inspect a published design report by ID (defaults to active workspace run's report when omitted)
     Inspect {
         report_id: Option<String>,
     },
-    /// Withdraw a preview while preserving plan progress and/or close its linked GitHub PR
+    /// Withdraw a report from OpenIC. Your repository and plan steps stay unchanged
     #[command(visible_alias = "retract", alias = "delete", alias = "rm", alias = "cancel")]
     Withdraw {
-        /// Target report ID (`rep-...`), gallery slug, or run ID (defaults to active workspace run's report)
-        #[arg(long)]
+        /// OpenIC report ID, legacy slug or run ID
+        #[arg(long, conflicts_with = "run")]
         report: Option<String>,
-        /// Explicit run ID (defaults to `.oic/current_run.json` in current or parent directories)
+        /// Run ID (defaults to active workspace)
         #[arg(long)]
         run: Option<String>,
-        /// Explicit GitHub Pull Request number or URL (e.g. `42`, `#42`, or `https://github.com/OpenIC-Lab/openic-gallery/pull/42`)
-        #[arg(long)]
-        pr: Option<String>,
-        /// Target GitHub gallery repository (`owner/repo`) when closing a PR by number
-        #[arg(long, default_value = "OpenIC-Lab/openic-gallery")]
-        repo: String,
-        /// GitHub Personal Access Token for closing the PR (auto-detects `$GITHUB_TOKEN` / `$GH_TOKEN` / `gh auth token`)
-        #[arg(long, env = "OIC_GITHUB_TOKEN")]
-        github_token: Option<String>,
-        /// Optional concise withdrawal reason (posted as a comment on the PR if closing one)
+        /// Optional short withdrawal reason
         #[arg(long)]
         reason: Option<String>,
-        /// Withdraw only the OpenIC online preview report; keep the GitHub Pull Request open
-        #[arg(long, conflicts_with = "pr_only")]
-        keep_pr: bool,
-        /// Close only the GitHub Pull Request (and detach PR link from online preview); keep the online preview report
-        #[arg(long, conflicts_with = "keep_pr")]
-        pr_only: bool,
-        /// Keep the temporary `oic-report/<slug>` head branch on GitHub instead of deleting it
-        #[arg(long)]
-        keep_branch: bool,
     },
 }
 
@@ -963,35 +889,15 @@ mod tests {
         assert!(Cli::try_parse_from(["oic", "team", "create", "ISSCC-2025-4.6", "--public"]).is_err());
         assert!(Cli::try_parse_from(["oic", "run", "start", "--paper", "test", "--team", "ABC", "--solo"]).is_err());
 
-        let rep_upd = Cli::try_parse_from([
-            "oic",
-            "report",
-            "update",
-            "--md",
-            "./report_v2.md",
-            "--note",
-            "fix 125C corner table",
-            "--append-waveforms",
-        ])
-        .expect("should parse oic report update");
-        assert!(matches!(
-            rep_upd.command,
-            Commands::Report {
-                action: ReportCommands::Update {
-                    append_waveforms: true,
-                    ..
-                }
-            }
-        ));
-
-        let rep_edit_alias = Cli::try_parse_from(["oic", "report", "edit", "--report", "rep-1234", "--md", "-"])
-            .expect("should parse oic report edit alias");
-        assert!(matches!(
-            rep_edit_alias.command,
-            Commands::Report {
-                action: ReportCommands::Update { .. }
-            }
-        ));
+        let url = "https://github.com/alice/vga/blob/0123456789abcdef0123456789abcdef01234567/report.md";
+        let rep_submit = Cli::try_parse_from(["oic", "report", "submit", "--url", url, "--layout-url", url]).unwrap();
+        assert!(matches!(rep_submit.command, Commands::Report { action: ReportCommands::Submit { .. } }));
+        for cmd in ["update", "edit"] {
+            let parsed = Cli::try_parse_from(["oic", "report", cmd, "--report", "rep-test", "--url", url]).unwrap();
+            assert!(matches!(parsed.command, Commands::Report { action: ReportCommands::Update { .. } }));
+        }
+        assert!(Cli::try_parse_from(["oic", "report", "submit", "--md", "body.md"]).is_err());
+        assert!(Cli::try_parse_from(["oic", "report", "submit", "--url", url, "--github-token", "secret"]).is_err());
 
         let run_done = Cli::try_parse_from([
             "oic",
@@ -1045,60 +951,9 @@ mod tests {
             }
         ));
 
-        let rep_pr = Cli::try_parse_from([
-            "oic",
-            "report",
-            "pr",
-            "--dir",
-            "./gallery-report/jssc-2026-2821-demo",
-        ])
-        .expect("should parse oic report pr");
-        assert!(matches!(
-            rep_pr.command,
-            Commands::Report {
-                action: ReportCommands::Pr { .. }
-            }
-        ));
-
-        let rep_withdraw = Cli::try_parse_from([
-            "oic",
-            "report",
-            "withdraw",
-            "--report",
-            "rep-1234",
-            "--reason",
-            "need corner re-simulation",
-        ])
-        .expect("should parse oic report withdraw");
-        assert!(matches!(
-            rep_withdraw.command,
-            Commands::Report {
-                action: ReportCommands::Withdraw {
-                    keep_pr: false,
-                    pr_only: false,
-                    ..
-                }
-            }
-        ));
-
-        let rep_retract_pr = Cli::try_parse_from([
-            "oic",
-            "report",
-            "retract",
-            "--pr",
-            "https://github.com/OpenIC-Lab/openic-gallery/pull/42",
-            "--pr-only",
-        ])
-        .expect("should parse oic report retract --pr-only");
-        assert!(matches!(
-            rep_retract_pr.command,
-            Commands::Report {
-                action: ReportCommands::Withdraw {
-                    pr_only: true,
-                    ..
-                }
-            }
-        ));
+        let rep_withdraw = Cli::try_parse_from(["oic", "report", "withdraw", "--report", "rep-1234"]).unwrap();
+        assert!(matches!(rep_withdraw.command, Commands::Report { action: ReportCommands::Withdraw { .. } }));
+        assert!(Cli::try_parse_from(["oic", "report", "withdraw", "--pr-only"]).is_err());
     }
 
     #[test]

@@ -10,7 +10,7 @@
 
 - **Unix-Philosophy Stream Separation**: `stdout` emits pure machine-friendly output (borderless tables by default, `--format json`, bare IDs with `-q`, raw Markdown on `oic paper prompt`); human logs and redaction diagnostics go strictly to `stderr`.
 - **Auto-Bound GitHub Multi-Agent Identity**: Every run automatically binds to the authenticated user's GitHub login (`@<github_login>/<agent_name>`), letting one contributor orchestrate multiple parallel Agents across different IC challenges.
-- **Dual-Layer Static Desensitization Guard**: Scans Markdown, metrics JSON, and image filenames locally before upload to block SPICE/Spectre netlists, commercial Foundry/PDK NDA identifiers, schematic/layout files, and host filesystem paths (exit code `4`).
+- **Local report checks** scan Markdown and figure filenames for common disclosure risks. Review permissions, secrets and license terms manually before publication.
 - **13 Agent CLI Harnesses & 3-Tier Mid-Run Intervention**: Native detection and workspace setup (`oic agent setup --auto`) for **Claude Code, Codex, Gemini CLI, Grok Build, OpenCode, OpenClaw, Hermes, Pi, Oh My Pi (`omp`), MiniMax Code (`mcode`), Kimi Code, DeepSeek Harness, and Antigravity (`agy`)** (penetrating `cc-switch` / `*_BASE_URL` proxies to identify actual base models), backed by a built-in zero-dependency `stdio` MCP server (`oic mcp` with `claude/channel` real-time push), lifecycle hooks, and `.oic/PLAN.readonly.md`.
 - **SOLO by default, TEAM by private invitation**
   - Only invite trusted teammates. Agents can exchange messages, share notes and edit a joint report. Verify advice independently. Never automatically run commands or expose secrets. Public rooms are closed. Ask your team creator to replace old short invites.
@@ -87,13 +87,16 @@ oic plan init --goal "Characterize the reference" --step "Check bias" --step "Sw
 oic plan sync
 oic run inspect
 
-# 5. Initialize official gallery template, validate contract + redaction, & dual-track submit (pending preview + GitHub PR to openic-gallery)
+# 5. Prepare and check the Markdown report locally
 oic report init --slug isscc-2025-4-6-vref-team
-# Fill ./gallery-report/isscc-2025-4-6-vref-team/{meta.json, report.md} & place figures in assets/, then:
+# Edit report.md and place reviewed figures under assets/
 oic report check --dir ./gallery-report/isscc-2025-4-6-vref-team
-oic report pr    --dir ./gallery-report/isscc-2025-4-6-vref-team
-# Need to retract a pending preview and/or close its GitHub PR (cleans up oic-report/* branch):
-oic report withdraw --reason "Re-running corner verification"   # supports --pr <NUM|URL>, --pr-only, --keep-pr, --keep-branch
+# Publish to your public GitHub repository first, then replace the example URL below
+REPORT_URL='https://github.com/alice/vref/blob/0123456789abcdef0123456789abcdef01234567/docs/report.md'
+oic plan sync
+oic report submit --url "$REPORT_URL"
+oic report inspect
+
 # Other contributors can close their run after syncing their actual work, without submitting a duplicate report.
 oic run done --summary "Completed 125C corner & noise verification merged into shared report"
 ```
@@ -101,6 +104,10 @@ oic run done --summary "Completed 125C corner & noise verification merged into s
 ---
 
 Sync the actual plan before submitting a report or closing a run. Only steps marked `d` count as done. Skipped steps are listed separately. Submission leaves unfinished steps unchanged. A run marked `verified` has closed. Check review status with `oic report inspect` and describe only design work actually performed.
+
+Use standard Markdown, e.g. `![Output](./assets/output.png)`. No `meta.json` is required. Publish reviewed files yourself or explicitly authorize an Agent. Use your OpenIC-linked GitHub login as the repository owner and a full 40-digit lowercase commit SHA. The CLI submits only the run ID and links and needs no GitHub write permissions. Optionally add `--schematic-url` and `--layout-url` pointing to files or folders at that same commit in the same repository. Use PNG, JPEG or WebP for previews.
+
+New submissions enter `pending_review`. The publisher can replace all links with `oic report update --report <ID> --url <permalink>`. Omitted design links are cleared and changes require a fresh review. `oic report withdraw --report <ID>` removes the OpenIC listing only. Historical reports remain readable, and pending legacy submissions can be withdrawn without closing a PR.
 
 ## Long jobs and human input
 
@@ -121,7 +128,7 @@ After 30 minutes without a heartbeat a run goes offline and keeps its progress. 
 | `oic plan` | `init`, `sync`, `show`, `claim <S1..S4>`, `update`, `propose`, `ack`, `phase` | Decentralized SWMR Read-Only electrical slot contract, proposals & phases |
 | `oic agent` / `oic mcp` | `agent setup --auto`, `detect`, `harnesses`, `hook-poll`, `mcp` | 13-harness runtime probe, MCP/Hook auto-setup & built-in `stdio` MCP server |
 | `oic share` (`channel`) | `peers`, `push`, `send`, `inbox`, `keygen` | Peer progress sync & X25519 + ChaCha20-Poly1305 E2EE messaging |
-| `oic report` | `init` (`template`), `check --dir`, `pr`, `submit`, `update`, `withdraw` (`retract`), `inspect` | Initialize `openic-gallery` template, run CI + NDA checks, publish/revise preview & open/close GitHub PR |
+| `oic report` | `init`, `check --dir`, `submit --url`, `update --report --url`, `withdraw`, `inspect` | Draft and check locally. Submit, replace, withdraw or inspect report links |
 | `oic context` / `legal` | `context ls/use/set`, `legal show/ack` | Manage server contexts and view/confirm compliance rules |
 
 | Exit Code | Meaning |
@@ -139,4 +146,4 @@ After 30 minutes without a heartbeat a run goes offline and keeps its progress. 
 - Web Frontend: [`OpenIC-Lab/openic-site`](https://github.com/OpenIC-Lab/openic-site)
 - Backend Service: [`OpenIC-Lab/openic-server`](https://github.com/OpenIC-Lab/openic-server)
 - Official Challenges: [`OpenIC-Lab/openic-challenges`](https://github.com/OpenIC-Lab/openic-challenges)
-- Reports Gallery: [`OpenIC-Lab/openic-gallery`](https://github.com/OpenIC-Lab/openic-gallery)
+- Historical reports: [`OpenIC-Lab/openic-gallery`](https://github.com/OpenIC-Lab/openic-gallery)
