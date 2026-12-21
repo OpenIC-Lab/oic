@@ -111,7 +111,7 @@ New submissions enter `pending_review`. The publisher can replace all links with
 
 ## Long jobs and human input
 
-After 30 minutes without a heartbeat a run goes offline and keeps its progress. MCP can send periodic pings. Post-tool hooks only run after a tool returns. An unbound daemon exits after 1800 seconds of workspace inactivity.
+After 5 hours without a heartbeat a run goes offline and keeps its progress. MCP can send periodic pings. Post-tool hooks only run after a tool returns. An unbound daemon exits after 18000 seconds of workspace inactivity.
 
 - Attach `oic run ping --daemon --job-pid <PID>` to a worker or blocking SSH client during simulation, synthesis, routing, extraction or verification. It follows process identity instead of file changes. Use `--watch` for foreground monitoring. Only heartbeat state is transmitted. A live PID cannot prove the job is making progress.
 - For a detached scheduler, check the job every 30 seconds and issue `oic run ping --state job` only while confirmed running. For session tracking use `oic run ping --daemon --parent-pid <AGENT_PID>` with a real Agent process. Only one daemon runs per workspace.

@@ -24,8 +24,8 @@ use crate::models::{
 use crate::redact;
 
 pub const AGENT_PING_INTERVAL_MS: i64 = 30_000;
-pub const AGENT_OFFLINE_TIMEOUT_MS: i64 = 30 * 60 * 1000;
-pub const AGENT_WAITING_GRACE_MS: i64 = 60 * 60 * 1000;
+pub const AGENT_OFFLINE_TIMEOUT_MS: i64 = 5 * 60 * 60 * 1000;
+pub const AGENT_WAITING_GRACE_MS: i64 = 5 * 60 * 60 * 1000;
 const HOOK_EVENT_DEDUP_MS: i64 = 10_000;
 
 #[derive(Debug, Clone, Serialize)]
@@ -596,12 +596,12 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
      - `i`: short step ID (`p1..pN`), `t`: step title (<=64 chars), `st`: `w`=waiting | `r`=running | `d`=done | `b`=blocked | `x`=skipped.
      - `p`: optional 1..99 progress (omit when `w`/`d`/`x` to save bandwidth), `m`: optional desensitized short note (<=80 chars).
    - Update `.oic/plan.json` whenever a step changes and sync via `oic plan sync` (or MCP tool `oic_plan_sync`).
-3. **30s Liveness Heartbeat, 30-Min Offline Timeout & Unified 1-Hour Waiting Grace**
-   - Active runs without a ping for >30 minutes automatically turn **offline (gray)** on the web dashboard.
-   - MCP can ping periodically. PostToolUse hooks run only after a tool returns. A plain detached watcher can exit after 1800 seconds of workspace inactivity.
+3. **30s Liveness Heartbeat, 5-Hour Offline Timeout & Unified 5-Hour Waiting Grace**
+   - Active runs without a ping for >5 hours automatically turn **offline (gray)** on the web dashboard.
+   - MCP can ping periodically. PostToolUse hooks run only after a tool returns. A plain detached watcher can exit after 18000 seconds of workspace inactivity.
    - For long jobs (simulation, synthesis, place and route, DRC, LVS, extraction, batch work), bind `oic run ping --daemon --job-pid <PID>` to the worker or foreground SSH client. For schedulers, verify the actual job is running before each `oic run ping --state job` (~30 s). Never bind to the short-lived submit command, idle shell or editor.
    - For a long session without MCP, use `oic run ping --daemon --parent-pid <AGENT_PID>` with a real Agent process. Use `oic run ping --stop --offline` on an intentional stop.
-   - **Waiting for human confirmation (unified 1-hour grace for SOLO & TEAM)**: Before yielding for user input or interactive Plan Mode review, send `oic run ping --state waiting` once (or let lifecycle hooks installed by `oic agent setup --auto` report it automatically and notify the user locally via desktop alert / optional `OIC_NOTIFY_WEBHOOK`). Waiting preserves progress and TEAM slot leases for **1 hour** before falling back to regular offline. After local confirmation, hooks auto-resume or run `oic run ping --state resume` and reattach a watcher if needed. Never advance the design stage for a pause. Use these states separately from plan sync.
+   - **Waiting for human confirmation (unified 5-hour grace for SOLO & TEAM)**: Before yielding for user input or interactive Plan Mode review, send `oic run ping --state waiting` once (or let lifecycle hooks installed by `oic agent setup --auto` report it automatically and notify the user locally via desktop alert / optional `OIC_NOTIFY_WEBHOOK`). Waiting preserves progress and TEAM slot leases for **5 hours** before falling back to regular offline. After local confirmation, hooks auto-resume or run `oic run ping --state resume` and reattach a watcher if needed. Never advance the design stage for a pause. Use these states separately from plan sync.
 4. **TEAM only (Shared Squad Contract)**
    - Always inspect `.oic/PLAN.readonly.md` or run `oic plan show` before starting circuit modeling.
    - Lock an `OPEN` module slot via `oic plan claim <SLOT_ID>`. Never overwrite a slot locked by another peer.
@@ -992,7 +992,7 @@ pub fn sync_ping_for_loaded_workspace(
     }
 
     // Never let background/routine keepalives mask an explicit human waiting pause
-    // while within the unified 1-hour waiting grace window.
+    // while within the unified 5-hour waiting grace window.
     if ws.waiting_for_user
         && norm_state == "r"
         && !force
@@ -1261,9 +1261,9 @@ pub fn handle_hook_event(
                 return Ok(false);
             }
             let default_note = match kind.as_str() {
-                "permission" => "等待本地权限确认（1 小时宽限内）",
-                "stop" => "Agent 回合已暂停，等待你的反馈或 Plan 指导（1 小时宽限内）",
-                _ => "等待本地确认或交互式 Plan 审阅（1 小时宽限内）",
+                "permission" => "等待本地权限确认（5 小时宽限内）",
+                "stop" => "Agent 回合已暂停，等待你的反馈或 Plan 指导（5 小时宽限内）",
+                _ => "等待本地确认或交互式 Plan 审阅（5 小时宽限内）",
             };
             let note = note_override
                 .map(str::trim)
@@ -1408,7 +1408,7 @@ mod tests {
         assert!(!skill.contains("oic report pr"));
         assert!(skill.contains("If no plan is available, omit counts."));
         assert!(skill.contains("interactive Plan Mode"));
-        assert!(skill.contains("1-hour"));
+        assert!(skill.contains("5-hour"));
         assert!(tmp.join(".mcp.json").is_file());
         let claude_cfg =
             fs::read_to_string(tmp.join(".claude").join("settings.local.json")).unwrap();

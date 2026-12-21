@@ -282,7 +282,7 @@ fn start_run_and_init_workspace(
                 .map(|root| root.join(".mcp.json").is_file())
                 .unwrap_or(false);
             if !has_mcp {
-                eprintln!("Keep this run online (30m timeout): run `oic agent setup --auto` (MCP) or `oic run ping --daemon` (use `--job-pid <PID>` for long EDA jobs).");
+                eprintln!("Keep this run online (5h timeout): run `oic agent setup --auto` (MCP) or `oic run ping --daemon` (use `--job-pid <PID>` for long EDA jobs).");
             }
         }
     } else if !quiet {
@@ -2751,7 +2751,7 @@ fn handle_run_ping(
         println!("{}", resp.st);
     } else {
         if resp.waiting_for_user {
-            eprintln!("Waiting for confirmation (1h grace window). Resume with oic run ping --state resume");
+            eprintln!("Waiting for confirmation (5h grace window). Resume with oic run ping --state resume");
         }
         eprintln!(
             "Ping OK for {} (status={}, ttl={}s, planHash={})",
