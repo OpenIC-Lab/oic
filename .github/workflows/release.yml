@@ -76,40 +76,39 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: macOS (${{ matrix.artifact }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-apple-darwin
-            artifact: oic-darwin-x86_64
-          - target: aarch64-apple-darwin
-            artifact: oic-darwin-aarch64
+    name: macOS (arm64 + x86_64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: macos-${{ matrix.target }}
-      - name: Build ${{ matrix.artifact }}
+          shared-key: macos-universal
+      - name: Build oic-darwin-aarch64 and oic-darwin-x86_64
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
-          cargo build --release --locked --target ${{ matrix.target }}
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/oic dist/${{ matrix.artifact }}
-          chmod +x dist/${{ matrix.artifact }}
-          file dist/${{ matrix.artifact }}
-      - name: Smoke test ${{ matrix.artifact }}
-        if: matrix.target == 'aarch64-apple-darwin'
-        run: ./dist/${{ matrix.artifact }} --version
+          cargo build --release --locked --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/oic dist/oic-darwin-aarch64
+          chmod +x dist/oic-darwin-aarch64
+          cargo build --release --locked --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/oic dist/oic-darwin-x86_64
+          chmod +x dist/oic-darwin-x86_64
+          file dist/oic-darwin-aarch64 dist/oic-darwin-x86_64
+      - name: Smoke test oic-darwin-aarch64
+        run: ./dist/oic-darwin-aarch64 --version
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          name: oic-darwin-aarch64
+          path: dist/oic-darwin-aarch64
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oic-darwin-x86_64
+          path: dist/oic-darwin-x86_64
           if-no-files-found: error
 
   build-windows:

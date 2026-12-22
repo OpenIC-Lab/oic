@@ -71,5 +71,9 @@ fi
 chmod +x "$TMP_BIN"
 mv -f "$TMP_BIN" "${INSTALL_DIR}/oic"
 
+# Best-effort sync of user-global OpenIC Agent Skill (~/.agents/skills/openic/SKILL.md)
+# so AI Agents in any folder immediately know `oic schematic` and `oic design`.
+"${INSTALL_DIR}/oic" agent setup --global --quiet >/dev/null 2>&1 || true
+
 echo "Installed oic -> ${INSTALL_DIR}/oic" >&2
 echo "Ensure ${INSTALL_DIR} is in your PATH, then run: oic version" >&2

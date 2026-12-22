@@ -868,7 +868,7 @@ pub enum AgentCommands {
     #[command(visible_alias = "ls")]
     Harnesses,
 
-    /// Auto-configure workspace `.agents/skills/openic/SKILL.md`, `.mcp.json`, and lifecycle hooks (`.claude`, `.codex`, `.gemini`, `.opencode`)
+    /// Auto-configure workspace `.agents/skills/openic/SKILL.md`, `.mcp.json`, lifecycle hooks, and user-global OpenIC Agent Skill
     Setup {
         /// Target harness ID (`auto`, `all`, `claude-code`, `codex`, `gemini-cli`, `grok-build`, `opencode`, `openclaw`, `hermes`, `pi`, `oh-my-pi`, `minimax-code`, `kimi-code`, `deepseek-harness`, `antigravity`)
         #[arg(long, default_value = "auto")]
@@ -876,6 +876,12 @@ pub enum AgentCommands {
         /// Convenience flag equivalent to `--harness auto`
         #[arg(long)]
         auto: bool,
+        /// Install/refresh ONLY user-global OpenIC Agent Skill (`~/.agents/skills/openic/SKILL.md` + detected `~/.claude`, `~/.codex`, `~/.gemini`) without creating workspace `.mcp.json` or hooks
+        #[arg(long)]
+        global: bool,
+        /// Skip updating user-global skill directories when configuring a workspace
+        #[arg(long, conflicts_with = "global")]
+        no_global: bool,
     },
 
     /// Poll incremental peer Channel messages & Plan revisions for lifecycle hooks (`PostToolUse` / `AfterTool` / `tool.execute.after`)
@@ -996,9 +1002,19 @@ mod tests {
         assert!(matches!(
             agent_setup.command,
             Commands::Agent {
-                action: AgentCommands::Setup { .. }
+                action: AgentCommands::Setup { auto: true, global: false, .. }
             }
         ));
+
+        let agent_setup_global = Cli::try_parse_from(["oic", "agent", "setup", "--global"])
+            .expect("should parse oic agent setup --global");
+        assert!(matches!(
+            agent_setup_global.command,
+            Commands::Agent {
+                action: AgentCommands::Setup { global: true, .. }
+            }
+        ));
+        assert!(Cli::try_parse_from(["oic", "agent", "setup", "--global", "--no-global"]).is_err());
 
         let mcp_cmd = Cli::try_parse_from(["oic", "mcp", "--poll-sec", "5"])
             .expect("should parse oic mcp");

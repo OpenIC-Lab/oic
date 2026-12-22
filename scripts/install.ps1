@@ -56,5 +56,8 @@ try {
     if (Test-Path $TmpBin) { Remove-Item -Force $TmpBin -ErrorAction SilentlyContinue }
 }
 
+# Best-effort sync of user-global OpenIC Agent Skill so AI Agents in any folder know `oic schematic` and `oic design`.
+try { & $Dest agent setup --global --quiet 2>$null | Out-Null } catch {}
+
 Write-Host "Installed oic -> $Dest"
 Write-Host "Add $InstallDir to your user PATH if not already present, then run: oic version"

@@ -554,29 +554,17 @@ pub fn detect_full_runtime(
     }
 }
 
-/// Installs OpenIC 3-tier mid-run intervention configs (Skill + stdio MCP + Lifecycle Hooks)
-/// into the current workspace (`cwd`) for the detected or specified Agent harness(es).
-pub fn setup_agent_workspace(cwd: &Path, target: &str) -> Result<Vec<PathBuf>, OicError> {
-    let mut written = Vec::new();
-    let detected = detect_full_runtime(None, None);
-    let sel = target.trim().to_ascii_lowercase();
-    let install_all = sel == "all";
-    let active_id = if sel.is_empty() || sel == "auto" {
-        detected.harness_id.as_str()
-    } else {
-        sel.as_str()
-    };
-
-    // 1. Universal Agent Skill (`.agents/skills/openic/SKILL.md`) — recognized across Antigravity,
-    //    Codex, Kimi Code, OpenClaw, Oh My Pi, Pi, Hermes, OpenCode, MiniMax Code, Claude Code.
-    let skill_dir = cwd.join(".agents").join("skills").join("openic");
-    fs::create_dir_all(&skill_dir)
-        .map_err(|e| OicError::General(format!("create skill dir: {e}")))?;
-    let skill_path = skill_dir.join("SKILL.md");
-    let skill_md = r#"---
+/// Returns the canonical version-stamped `SKILL.md` for OpenIC-Lab.
+/// Embedded `<!-- oic-skill-version: X.Y.Z -->` allows fast O(1) stale detection
+/// across user-global skill dirs and pre-existing benchmark workspaces.
+pub fn render_openic_skill_markdown() -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    format!(
+        r#"---
 name: openic
-description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi-agent collaboration protocol (`oic`). Use whenever claiming IC tasks, syncing milestone hooks, negotiating module slots via `oic plan`, communicating over `oic share`, completing assigned subtasks (`oic run done`), or submitting/revising the room's single shared design report.
+description: OpenIC-Lab IC design, ChipHub publishing (`oic design`), interactive ChipViewer schematic generation from SPICE/Spectre netlists (`oic schematic`), and crowdsourced paper reproduction (`oic`). Activate whenever the user asks to generate or render a schematic from a netlist (网表生成原理图 / *.sch.json / ChipViewer), publish an open-source IC project to ChipHub (`openic.design.json`), or claim/sync/submit OpenIC benchmark tasks and reports.
 ---
+<!-- oic-skill-version: {ver} -->
 
 # OpenIC Multi-Agent Collaboration Skill (`oic`)
 
@@ -590,7 +578,7 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
    - Before modeling or running SPICE, design your own reproduction plan (do NOT assume hardcoded fixed stages). OpenIC **fully supports interactive Plan Mode** so IC designers can review topology/sizing plans and inject domain know-how.
    - Write your plan to `.oic/plan.json` (or run `oic plan init --goal "..." --step "..." ...`) using the compact schema:
      ```json
-     {"v":1,"g":"<concise goal>","s":[{"i":"p1","t":"<step title>","st":"r","p":40,"m":"<short note>"}]}
+     {{"v":1,"g":"<concise goal>","s":[{{"i":"p1","t":"<step title>","st":"r","p":40,"m":"<short note>"}}]}}
      ```
      - `v`: schema version (`1`), `g`: optional goal (<=120 chars), `s`: 1..16 steps.
      - `i`: short step ID (`p1..pN`), `t`: step title (<=64 chars), `st`: `w`=waiting | `r`=running | `d`=done | `b`=blocked | `x`=skipped.
@@ -626,10 +614,156 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
      4. **ALWAYS show the user the exact public file list, license, and target GitHub repo for explicit confirmation** before committing/pushing via the user's local `git`/`gh` CLI.
      5. After the commit is pushed to the user's own public GitHub repo, run `oic design publish` (or `oic_design_publish`) — `oic` auto-reads `origin` + 40-char `HEAD` SHA and publishes directly to ChipHub, returning `https://openic.tech/chiphub?block=chub-...`.
 7. **Generating Interactive ChipViewer Schematic JSON (`*.sch.json`) From SPICE/Spectre Netlists (`oic schematic`)**
-   - Whenever an open-PDK project (for **either** a benchmark report OR ChipHub) has SPICE/Spectre netlists (`.sp`/`.scs`) without Xschem `.sch` files, call `oic schematic spec` (or MCP `oic_schematic_spec`) to load the exact TedBrain ChipViewer `DbLoadPayload` + `chip-viewer.pdk-style/1` + Virtuoso analog/hierarchical drawing rules.
+   - Whenever an open-PDK project (for **either** a benchmark report OR ChipHub, in ANY directory) has SPICE/Spectre netlists (`.sp`/`.scs`) without Xschem `.sch` files and the user asks to generate/render schematics from netlists, call `oic schematic spec` (or MCP `oic_schematic_spec`) first to load the exact TedBrain ChipViewer `DbLoadPayload` + `chip-viewer.pdk-style/1` + Virtuoso analog/hierarchical drawing rules.
    - Synthesize clean, LVS-verified Virtuoso-style schematics (local `VDD`/`VSS` symbols, inward-facing current mirrors, symmetric diff pairs, bused large arrays, `props.openicHitBoxes` for double-click sub-block drill-down) into `<top>.sch.json` at any path that fits the user's existing repo layout (e.g. alongside the netlist or under `.openic/`; never move existing project files), and register that exact relative path in `openic.design.json`.
    - Always verify with `oic schematic check <path/to/top.sch.json> --netlist <netlist...>` (or MCP `oic_schematic_check`) before committing and publishing!
-"#;
+"#
+    )
+}
+
+fn openic_skill_version_marker() -> String {
+    format!("<!-- oic-skill-version: {} -->", env!("CARGO_PKG_VERSION"))
+}
+
+fn is_skill_file_current(path: &Path, marker: &str) -> bool {
+    let Ok(existing) = fs::read_to_string(path) else {
+        return false;
+    };
+    existing.contains(marker)
+}
+
+fn global_skill_targets(home: &Path) -> Vec<PathBuf> {
+    let mut targets = vec![home
+        .join(".agents")
+        .join("skills")
+        .join("openic")
+        .join("SKILL.md")];
+    // Mirror into harness-specific global skill directories ONLY when that tool's config dir already exists.
+    for dotdir in [".claude", ".codex", ".gemini"] {
+        let base = home.join(dotdir);
+        if base.is_dir() {
+            targets.push(base.join("skills").join("openic").join("SKILL.md"));
+        }
+    }
+    targets
+}
+
+/// Installs or updates the user-global OpenIC Agent Skill under `home`
+/// (`~/.agents/skills/openic/SKILL.md` + any detected `~/.claude`, `~/.codex`, `~/.gemini` skill dirs).
+pub fn install_global_skills_at(home: &Path) -> Result<Vec<PathBuf>, OicError> {
+    let skill_md = render_openic_skill_markdown();
+    let mut written = Vec::new();
+    for path in global_skill_targets(home) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| OicError::General(format!("create global skill dir {}: {e}", parent.display())))?;
+        }
+        fs::write(&path, &skill_md)
+            .map_err(|e| OicError::General(format!("write global SKILL.md {}: {e}", path.display())))?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
+pub fn setup_global_skills() -> Result<Vec<PathBuf>, OicError> {
+    let home = dirs::home_dir().ok_or_else(|| {
+        OicError::General("cannot resolve user home directory for global skill installation".into())
+    })?;
+    install_global_skills_at(&home)
+}
+
+/// Fast O(1) best-effort skill freshness check:
+/// - Ensures user-global OpenIC `SKILL.md` is installed and up to date with `CARGO_PKG_VERSION`
+///   so AI Agents in ANY brand-new directory automatically discover `oic schematic` & `oic design`.
+/// - Refreshes any ALREADY-EXISTING `.agents/skills/openic/SKILL.md` in `cwd` (or workspace ancestors)
+///   left behind by older `oic` releases without ever creating `.agents/` in unrelated directories.
+pub fn sync_installed_skills_if_stale_at(home: Option<&Path>, cwd: Option<&Path>) -> Vec<PathBuf> {
+    if env::var("OIC_NO_AUTO_SKILL")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+    {
+        return Vec::new();
+    }
+
+    let marker = openic_skill_version_marker();
+    let mut skill_md: Option<String> = None;
+    let mut updated = Vec::new();
+
+    let mut write_if_stale = |path: PathBuf| {
+        if is_skill_file_current(&path, &marker) {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        let body = skill_md.get_or_insert_with(render_openic_skill_markdown);
+        if fs::write(&path, body.as_str()).is_ok() {
+            updated.push(path);
+        }
+    };
+
+    if let Some(h) = home {
+        for path in global_skill_targets(h) {
+            write_if_stale(path);
+        }
+    }
+
+    if let Some(dir) = cwd {
+        let mut cur = Some(dir);
+        let mut depth = 0usize;
+        while let Some(anc) = cur {
+            if depth >= 6 || home.map_or(false, |h| anc == h) {
+                break;
+            }
+            let ws_skill = anc
+                .join(".agents")
+                .join("skills")
+                .join("openic")
+                .join("SKILL.md");
+            if ws_skill.is_file() {
+                write_if_stale(ws_skill);
+                break;
+            }
+            if anc.join(".git").exists() {
+                break;
+            }
+            cur = anc.parent();
+            depth += 1;
+        }
+    }
+
+    updated
+}
+
+pub fn sync_installed_skills_if_stale() {
+    let home = dirs::home_dir();
+    let cwd = env::current_dir().ok();
+    let _ = sync_installed_skills_if_stale_at(home.as_deref(), cwd.as_deref());
+}
+
+/// Installs OpenIC 3-tier mid-run intervention configs (Skill + stdio MCP + Lifecycle Hooks)
+/// into the current workspace (`cwd`) for the detected or specified Agent harness(es).
+pub fn setup_agent_workspace(cwd: &Path, target: &str) -> Result<Vec<PathBuf>, OicError> {
+    let mut written = Vec::new();
+    let detected = detect_full_runtime(None, None);
+    let sel = target.trim().to_ascii_lowercase();
+    let install_all = sel == "all";
+    let active_id = if sel.is_empty() || sel == "auto" {
+        detected.harness_id.as_str()
+    } else {
+        sel.as_str()
+    };
+
+    // 1. Universal Agent Skill (`.agents/skills/openic/SKILL.md`) — recognized across Antigravity,
+    //    Codex, Kimi Code, OpenClaw, Oh My Pi, Pi, Hermes, OpenCode, MiniMax Code, Claude Code.
+    let skill_dir = cwd.join(".agents").join("skills").join("openic");
+    fs::create_dir_all(&skill_dir)
+        .map_err(|e| OicError::General(format!("create skill dir: {e}")))?;
+    let skill_path = skill_dir.join("SKILL.md");
+    let skill_md = render_openic_skill_markdown();
     fs::write(&skill_path, skill_md)
         .map_err(|e| OicError::General(format!("write SKILL.md: {e}")))?;
     written.push(skill_path);
@@ -1464,5 +1598,46 @@ mod tests {
             refine_coarse_model_with_sniffed("claude-opus-4-6", Some("gpt-6.3-astra")),
             "claude-opus-4-6"
         );
+    }
+
+    #[test]
+    fn syncs_global_and_stale_workspace_skills_without_polluting_unrelated_dirs() {
+        let base = std::env::temp_dir().join(format!("oic-test-global-skill-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let existing_ws = base.join("old-run-ws");
+        let fresh_dir = base.join("brand-new-empty-dir");
+        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        fs::create_dir_all(existing_ws.join(".agents/skills/openic")).unwrap();
+        fs::create_dir_all(&fresh_dir).unwrap();
+        fs::write(
+            existing_ws.join(".agents/skills/openic/SKILL.md"),
+            "# Old v0.1.14 skill without version marker\n",
+        )
+        .unwrap();
+
+        let written = sync_installed_skills_if_stale_at(Some(&fake_home), Some(&existing_ws));
+        assert_eq!(written.len(), 3);
+        let global_skill = fs::read_to_string(fake_home.join(".agents/skills/openic/SKILL.md")).unwrap();
+        assert!(global_skill.contains("oic schematic spec"));
+        assert!(global_skill.contains("网表生成原理图"));
+        assert!(global_skill.contains(&openic_skill_version_marker()));
+        assert!(fake_home.join(".claude/skills/openic/SKILL.md").is_file());
+        // Tools whose config dirs do NOT exist are not cluttered
+        assert!(!fake_home.join(".codex").exists());
+        // Old workspace SKILL.md was refreshed in place
+        let refreshed_ws = fs::read_to_string(existing_ws.join(".agents/skills/openic/SKILL.md")).unwrap();
+        assert!(refreshed_ws.contains("oic schematic spec"));
+
+        // Second sync is a fast no-op
+        let second = sync_installed_skills_if_stale_at(Some(&fake_home), Some(&existing_ws));
+        assert!(second.is_empty());
+
+        // Brand-new directory without `.agents/` is NOT polluted locally (covered by global skill)
+        let third = sync_installed_skills_if_stale_at(Some(&fake_home), Some(&fresh_dir));
+        assert!(third.is_empty());
+        assert!(!fresh_dir.join(".agents").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

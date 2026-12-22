@@ -339,7 +339,7 @@ fn needs_preflight_auto_update(cmd: &Commands) -> bool {
                 action: PaperCommands::Prompt { .. }
             }
             | Commands::Agent {
-                action: AgentCommands::Setup { .. }
+                action: AgentCommands::Setup { global: false, .. }
             }
     )
 }
@@ -363,6 +363,12 @@ fn execute(cli: Cli) -> Result<(), OicError> {
     // always execute on the latest release (via atomic binary swap + transparent `exec()`).
     if needs_preflight_auto_update(&cli.command) {
         updater::ensure_latest_and_reexec_if_needed(&host, cli.quiet)?;
+    }
+
+    // Keep user-global OpenIC Agent Skill (~/.agents/skills/openic/SKILL.md + detected harnesses)
+    // and any pre-existing workspace SKILL.md silently fresh across upgrades (O(1) version marker check).
+    if !matches!(cli.command, Commands::Update { .. }) {
+        harness::sync_installed_skills_if_stale();
     }
 
     let api = ApiClient::new(host.clone(), token)?;
@@ -421,6 +427,18 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 target_version.as_deref(),
                 cli.quiet,
             )?;
+            if outcome.updated {
+                if let Some(ref installed) = outcome.installed_path {
+                    let _ = Command::new(installed)
+                        .args(["agent", "setup", "--global", "--quiet"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            } else if !check {
+                harness::sync_installed_skills_if_stale();
+            }
             if cli.format == OutputFormat::Json {
                 print_json(&outcome)?;
             } else if cli.quiet {
@@ -1667,22 +1685,52 @@ fn execute(cli: Cli) -> Result<(), OicError> {
             AgentCommands::Setup {
                 harness: target,
                 auto,
+                global,
+                no_global,
             } => {
                 let cwd = std::env::current_dir()
                     .map_err(|e| OicError::General(format!("cannot read current dir: {e}")))?;
-                let effective = if auto { "auto" } else { target.as_str() };
-                let written = harness::setup_agent_workspace(&cwd, effective)?;
+                let effective = if global {
+                    "global"
+                } else if auto {
+                    "auto"
+                } else {
+                    target.as_str()
+                };
+                let mut written = if global {
+                    let mut paths = harness::setup_global_skills()?;
+                    // Also refresh an already-existing workspace SKILL.md if present in cwd/ancestors
+                    let ws_refreshed = harness::sync_installed_skills_if_stale_at(None, Some(&cwd));
+                    paths.extend(ws_refreshed);
+                    paths
+                } else {
+                    let mut paths = harness::setup_agent_workspace(&cwd, effective)?;
+                    if !no_global {
+                        if let Ok(global_paths) = harness::setup_global_skills() {
+                            paths.extend(global_paths);
+                        }
+                    }
+                    paths
+                };
+                written.sort();
+                written.dedup();
                 if cli.format == OutputFormat::Json {
                     print_json(&serde_json::json!({
                         "target": effective,
+                        "global": global || !no_global,
                         "writtenFiles": written,
                     }))?;
                 } else if cli.quiet {
                     for p in written {
                         println!("{}", p.display());
                     }
+                } else if global {
+                    eprintln!("Installed/refreshed user-global OpenIC Agent Skill:");
+                    for p in written {
+                        println!("  + {}", p.display());
+                    }
                 } else {
-                    eprintln!("Configured OpenIC 3-tier Agent workspace integration (MCP + Hooks + Skill):");
+                    eprintln!("Configured OpenIC 3-tier Agent workspace + global Skill integration:");
                     for p in written {
                         println!("  + {}", p.display());
                     }
