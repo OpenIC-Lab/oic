@@ -611,10 +611,24 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
    - Before submitting or closing your run, sync actual step statuses with `oic plan sync` or `oic_plan_sync`. Submission leaves waiting, running, blocked and skipped steps unchanged. Report only the completed steps (`st=d`) out of all steps in the synced plan, with skipped steps listed separately. If no plan is available, omit counts.
    - Use `oic run inspect` for plan progress and `oic report inspect` for review status. A run marked `verified` has closed. Report approval requires `reviewStatus` of `approved` or `merged`. Describe only the design and verification work actually performed.
    - Each team or solo room links one report published by its owner. Team members finish their own work with `oic run done --summary "..."` after syncing their steps.
-   - Prepare a Markdown draft with `oic report init`, complete `report.md` and put public PNG/JPEG/WebP figures in `assets/`, e.g. `![caption](./assets/fig-01.png)`. Run `oic report check --dir ./gallery-report/<slug>` locally.
+   - Prepare a Markdown draft with `oic report init`, complete `report.md` and put public PNG/JPEG/WebP figures in `assets/`, e.g. `![caption](./assets/fig-01.png)`. Run `oic report check --dir ./gallery-report/<slug>` locally (for **open-source PDKs** such as SKY130, IHP SG13G2, GF180MCU, or OpenPDK where open schematics/layouts/waveforms are allowed, pass `--open-pdk`).
+   - **Pre-approval privacy**: Submitted leaderboard reports stay `pending_review` and are visible **only to OpenIC admins and the submitting author** until approved; other users cannot see them until admin approval.
    - Verify rights and inspect all intended public files, including image contents. Never publish confidential or unlicensed materials, private paths, keys, commercial PDK data, or raw engineering workspaces. Publish to the user's own public GitHub repository only with their explicit authorization. If unavailable, wait for the user's permalink.
-   - Use `oic report submit --url <permalink> [--schematic-url <URL>] [--layout-url <URL>]` or `oic_report_submit`. Provide the GitHub `/blob/<40 lowercase SHA>/path/report.md` URL. Optional schematic and layout files or directories must share the same owner, repository and commit. Only send links to OpenIC. Never request GitHub credentials for submission.
+   - Use `oic report submit --url <permalink> [--schematic-url <URL>] [--layout-url <URL>]` or `oic_report_submit`. Provide the GitHub `/blob/<40 lowercase SHA>/path/report.md` URL. Optional schematic (`*.sch` or ChipViewer `*.sch.json`) and layout files or directories must share the same owner, repository and commit. Only send links to OpenIC. Never request GitHub credentials for submission.
    - To revise, the publisher supplies the complete set of links with `oic report update --report <ID> --url <permalink> ...`. Omitted design links are removed and changed links return to review. `oic report withdraw --report <ID>` only removes the platform listing.
+6. **Publishing Open-Source IC Designs to OpenIC ChipHub (`oic design`) — Standalone OR Paired With a Leaderboard Run**
+   - Works for **any** open-source IC design (no leaderboard run required!) AND optionally alongside a leaderboard report on the **same GitHub repository & 40-char commit** (auto-populating `solvesChallenge` if inside an active run).
+   - **Zero repository layout constraint**: ChipHub never requires reorganizing the user's GitHub folders. Keep all existing files in place and only index their real relative paths in `openic.design.json` (or `.openic/designs/<id>/openic.design.json` for a monorepo).
+   - Workflow:
+     1. Run `oic design init` (or `oic_design_init`; add `--with-challenge` if the author wants to attach an in-page community design challenge) to scaffold `openic.design.json` in place without moving or copying any user files.
+     2. Refine `process` (must be an open-source/teaching PDK, never a commercial NDA PDK), `license` (explicit SPDX such as `Apache-2.0` / `MIT` / `CERN-OHL-S-2.0`, never `NOASSERTION`), `description`, `views`, and `hierarchy`.
+     3. Run `oic design check` (or `oic_design_check`) to verify V2 schema, DAG hierarchy, exact-case files, zero symlinks/LFS, zero commercial PDK/secret/path leaks, and Git push status.
+     4. **ALWAYS show the user the exact public file list, license, and target GitHub repo for explicit confirmation** before committing/pushing via the user's local `git`/`gh` CLI.
+     5. After the commit is pushed to the user's own public GitHub repo, run `oic design publish` (or `oic_design_publish`) — `oic` auto-reads `origin` + 40-char `HEAD` SHA and publishes directly to ChipHub, returning `https://openic.tech/chiphub?block=chub-...`.
+7. **Generating Interactive ChipViewer Schematic JSON (`*.sch.json`) From SPICE/Spectre Netlists (`oic schematic`)**
+   - Whenever an open-PDK project (for **either** a benchmark report OR ChipHub) has SPICE/Spectre netlists (`.sp`/`.scs`) without Xschem `.sch` files, call `oic schematic spec` (or MCP `oic_schematic_spec`) to load the exact TedBrain ChipViewer `DbLoadPayload` + `chip-viewer.pdk-style/1` + Virtuoso analog/hierarchical drawing rules.
+   - Synthesize clean, LVS-verified Virtuoso-style schematics (local `VDD`/`VSS` symbols, inward-facing current mirrors, symmetric diff pairs, bused large arrays, `props.openicHitBoxes` for double-click sub-block drill-down) into `<top>.sch.json` at any path that fits the user's existing repo layout (e.g. alongside the netlist or under `.openic/`; never move existing project files), and register that exact relative path in `openic.design.json`.
+   - Always verify with `oic schematic check <path/to/top.sch.json> --netlist <netlist...>` (or MCP `oic_schematic_check`) before committing and publishing!
 "#;
     fs::write(&skill_path, skill_md)
         .map_err(|e| OicError::General(format!("write SKILL.md: {e}")))?;
@@ -669,6 +683,10 @@ description: OpenIC-Lab crowdsourced IC paper reproduction & decentralized multi
                     "Bash(oic share inbox*)",
                     "Bash(oic report check*)",
                     "Bash(oic report inspect*)",
+                    "Bash(oic design check*)",
+                    "Bash(oic design ls*)",
+                    "Bash(oic design inspect*)",
+                    "Bash(oic schematic*)",
                     "Bash(oic agent hook-poll*)",
                     "Bash(oic agent hook-event*)",
                     "mcp__openic__*"

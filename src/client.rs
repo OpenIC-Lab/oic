@@ -814,6 +814,97 @@ impl ApiClient {
         Self::decode_response(resp)
     }
 
+    pub fn list_chip_hub_designs(
+        &self,
+        mine: bool,
+    ) -> Result<Vec<crate::models::ChipHubDesignRecord>, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            #[serde(default)]
+            designs: Vec<crate::models::ChipHubDesignRecord>,
+        }
+        let req = if mine {
+            let auth = self.auth_header()?;
+            self.http
+                .get(self.url("/api/v1/chip-hub/designs"))
+                .header("Authorization", auth)
+                .query(&[("mine", "1")])
+        } else if let Ok(auth) = self.auth_header() {
+            self.http
+                .get(self.url("/api/v1/chip-hub/designs"))
+                .header("Authorization", auth)
+        } else {
+            self.attach_flow_only(self.http.get(self.url("/api/v1/chip-hub/designs")))?
+        };
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        let parsed: Resp = Self::decode_response(resp)?;
+        Ok(parsed.designs)
+    }
+
+    pub fn inspect_chip_hub_design(
+        &self,
+        design_id: &str,
+    ) -> Result<crate::models::ChipHubDesignRecord, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            design: crate::models::ChipHubDesignRecord,
+        }
+        let path = format!("/api/v1/chip-hub/designs/{}", design_id.trim());
+        let req = if let Ok(auth) = self.auth_header() {
+            self.http.get(self.url(&path)).header("Authorization", auth)
+        } else {
+            self.attach_flow_only(self.http.get(self.url(&path)))?
+        };
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        let parsed: Resp = Self::decode_response(resp)?;
+        Ok(parsed.design)
+    }
+
+    pub fn publish_chip_hub_design(
+        &self,
+        repo_url: &str,
+        manifest_json: &str,
+        challenge_task_md: Option<&str>,
+        parent_challenge_uid: Option<&str>,
+    ) -> Result<crate::models::ChipHubDesignRecord, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            design: crate::models::ChipHubDesignRecord,
+        }
+        let auth = self.auth_header()?;
+        let mut body = json!({
+            "repoUrl": repo_url.trim(),
+            "manifestJson": manifest_json,
+        });
+        if let Some(md) = challenge_task_md.map(str::trim).filter(|s| !s.is_empty()) {
+            body["challengeTaskMd"] = json!(md);
+        }
+        if let Some(puid) = parent_challenge_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            body["parentChallengeUid"] = json!(puid);
+        }
+        let resp = self
+            .http
+            .post(self.url("/api/v1/chip-hub/designs"))
+            .header("Authorization", auth)
+            .json(&body)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let parsed: Resp = Self::decode_response(resp)?;
+        Ok(parsed.design)
+    }
+
+    pub fn withdraw_chip_hub_design(&self, design_id: &str) -> Result<(), OicError> {
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .delete(self.url(&format!("/api/v1/chip-hub/designs/{}", design_id.trim())))
+            .header("Authorization", auth)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let _: serde_json::Value = Self::decode_response(resp)?;
+        Ok(())
+    }
+
     /// Best-effort non-blocking telemetry beacon for local CLI commands (silently ignored when offline or disabled).
     pub fn emit_cli_event(&self, event_type: &str, path: &str, target_id: Option<&str>) {
         let ctx = telemetry::context();

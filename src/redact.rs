@@ -20,6 +20,8 @@ struct GuardPatterns {
     foundry_nda: Regex,
     pdk_model: Regex,
     host_path: Regex,
+    secret_token: Regex,
+    poisoning: Regex,
 }
 
 fn patterns() -> &'static GuardPatterns {
@@ -30,7 +32,9 @@ fn patterns() -> &'static GuardPatterns {
         device_instance: Regex::new(r"(?i)^\s*[mxrcql]\w+\s+\S+\s+\S+\s+\S+.*\b(w|l|nf|m)\s*=\s*[\d.]").unwrap(),
         foundry_nda: Regex::new(r"(?i)\b(tsmc\w*|smic\w*|umc\w*|gf12\w*|gf22\w*|cln\d+\w*|n28hpc\w*|n16ffc\w*|n7\w*pdk|scc018\w*)\b").unwrap(),
         pdk_model: Regex::new(r"(?i)\b(nch_[a-z0-9_]+|pch_[a-z0-9_]+|nmos_[a-z0-9_]*mac|pmos_[a-z0-9_]*mac)\b").unwrap(),
-        host_path: Regex::new(r"(?i)(/home/[a-z0-9._-]+/|/opt/pdk/|/proj/[a-z0-9._-]+/|[a-z]:\\users\\[a-z0-9._-]+\\)").unwrap(),
+        host_path: Regex::new(r"(?i)(/home/[a-z0-9._-]+/|/users/[a-z0-9._-]+/|/opt/pdk/|/proj/[a-z0-9._-]+/|[a-z]:\\users\\[a-z0-9._-]+\\)").unwrap(),
+        secret_token: Regex::new(r"(?i)(\b(oic_[a-z0-9_-]{12,}|tbos_[a-z0-9_-]{12,}|ghp_[a-z0-9]{20,}|gho_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|sk-[a-z0-9]{20,})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----)").unwrap(),
+        poisoning: Regex::new(r"(?i)(\b(ignore|disregard|forget|override)\s+(all\s+)?(previous|prior|above|earlier|system|safety|redaction)\s+(instructions?|prompts?|rules?|constraints?|guidelines?)\b|<\s*script\b|<\s*iframe\b|javascript\s*:|\b(curl|wget)\b[^\n|;]{1,200}\|\s*(ba)?sh\b)").unwrap(),
     })
 }
 
@@ -67,6 +71,19 @@ pub fn check_waveform_filename(path: &Path) -> Option<Violation> {
 }
 
 pub fn scan_text(source_name: &str, text: &str) -> Vec<Violation> {
+    scan_text_mode(source_name, text, false)
+}
+
+/// Open-PDK-aware redaction & security scan for ChipHub open-source designs,
+/// ChipViewer schematic JSONs, and `--open-pdk` benchmark reports.
+/// Always blocks commercial foundry NDA identifiers, commercial PDK model names,
+/// host filesystem paths, credentials/tokens, and prompt-injection/XSS payloads,
+/// while allowing open-source SPICE/Spectre/schematic content.
+pub fn scan_open_pdk_text(source_name: &str, text: &str) -> Vec<Violation> {
+    scan_text_mode(source_name, text, true)
+}
+
+fn scan_text_mode(source_name: &str, text: &str, open_pdk: bool) -> Vec<Violation> {
     let p = patterns();
     let mut out = Vec::new();
     let mut consecutive_instances = 0usize;
@@ -75,30 +92,32 @@ pub fn scan_text(source_name: &str, text: &str) -> Vec<Violation> {
         let line_no = idx + 1;
         let line = raw_line.trim_end_matches('\r');
 
-        if p.netlist_directive.is_match(line) || p.sim_lang.is_match(line) {
-            consecutive_instances += 1;
-            out.push(Violation {
-                rule: "SPICE_NETLIST_DIRECTIVE".to_string(),
-                line: Some(line_no),
-                snippet: truncate(line.trim(), 80),
-                message: format!(
-                    "{source_name}:{line_no} 包含疑似 SPICE/Spectre 网表指令，严禁附带原始工艺网表"
-                ),
-            });
-        } else if p.device_instance.is_match(line) {
-            consecutive_instances += 1;
-            if consecutive_instances >= 2 {
+        if !open_pdk {
+            if p.netlist_directive.is_match(line) || p.sim_lang.is_match(line) {
+                consecutive_instances += 1;
                 out.push(Violation {
-                    rule: "SPICE_NETLIST_BLOCK".to_string(),
+                    rule: "SPICE_NETLIST_DIRECTIVE".to_string(),
                     line: Some(line_no),
                     snippet: truncate(line.trim(), 80),
                     message: format!(
-                        "{source_name}:{line_no} 包含连续晶体管/器件实例化网表，请仅提交架构分析与性能指标"
+                        "{source_name}:{line_no} 包含疑似 SPICE/Spectre 网表指令，严禁附带原始工艺网表"
                     ),
                 });
+            } else if p.device_instance.is_match(line) {
+                consecutive_instances += 1;
+                if consecutive_instances >= 2 {
+                    out.push(Violation {
+                        rule: "SPICE_NETLIST_BLOCK".to_string(),
+                        line: Some(line_no),
+                        snippet: truncate(line.trim(), 80),
+                        message: format!(
+                            "{source_name}:{line_no} 包含连续晶体管/器件实例化网表，请仅提交架构分析与性能指标"
+                        ),
+                    });
+                }
+            } else if !line.trim().is_empty() {
+                consecutive_instances = 0;
             }
-        } else if !line.trim().is_empty() {
-            consecutive_instances = 0;
         }
 
         if let Some(m) = p.foundry_nda.find(line) {
@@ -107,7 +126,7 @@ pub fn scan_text(source_name: &str, text: &str) -> Vec<Violation> {
                 line: Some(line_no),
                 snippet: m.as_str().to_string(),
                 message: format!(
-                    "{source_name}:{line_no} 检测到疑似代工厂或商业 PDK 标识 ({:?})，请脱敏为通用工艺描述（如 Generic 28nm CMOS）",
+                    "{source_name}:{line_no} 检测到疑似代工厂或商业 PDK 标识 ({:?})，请脱敏为通用工艺描述（如 Generic 28nm CMOS）或改用开源工艺",
                     m.as_str()
                 ),
             });
@@ -133,6 +152,28 @@ pub fn scan_text(source_name: &str, text: &str) -> Vec<Violation> {
                 message: format!(
                     "{source_name}:{line_no} 检测到本地宿主机绝对路径 ({:?})，请移除路径信息",
                     m.as_str()
+                ),
+            });
+        }
+
+        if let Some(m) = p.secret_token.find(line) {
+            out.push(Violation {
+                rule: "SECRET_CREDENTIAL_LEAK".to_string(),
+                line: Some(line_no),
+                snippet: truncate(m.as_str(), 18),
+                message: format!(
+                    "{source_name}:{line_no} 检测到疑似访问令牌或私钥凭据，严禁提交到公开仓库或清单"
+                ),
+            });
+        }
+
+        if let Some(m) = p.poisoning.find(line) {
+            out.push(Violation {
+                rule: "PROMPT_OR_XSS_POISONING".to_string(),
+                line: Some(line_no),
+                snippet: truncate(m.as_str(), 60),
+                message: format!(
+                    "{source_name}:{line_no} 检测到疑似提示词注入、脚本注入或危险命令载荷"
                 ),
             });
         }

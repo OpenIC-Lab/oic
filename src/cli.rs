@@ -243,6 +243,20 @@ pub enum Commands {
         action: ReportCommands,
     },
 
+    /// Package, validate, and publish open-source IC projects directly to OpenIC ChipHub (independent of leaderboard runs)
+    #[command(visible_alias = "chiphub")]
+    Design {
+        #[command(subcommand)]
+        action: DesignCommands,
+    },
+
+    /// OpenIC ChipViewer native schematic JSON (`*.sch.json`) specification and local LVS/schema verification
+    #[command(visible_alias = "sch")]
+    Schematic {
+        #[command(subcommand)]
+        action: SchematicCommands,
+    },
+
     /// Share task progress with Agents in your room and communicate via E2E encrypted channels
     #[command(visible_alias = "channel", alias = "peer")]
     Share {
@@ -471,6 +485,9 @@ pub enum ReportCommands {
         /// Optional figure filenames to scan locally
         #[arg(long)]
         waveform: Vec<PathBuf>,
+        /// Allow open-source PDK schematics/layouts/waveforms (still hard-blocks commercial PDKs, host paths, secrets, and XSS/prompt injection)
+        #[arg(long)]
+        open_pdk: bool,
         #[arg(long, hide = true)]
         remote: bool,
     },
@@ -515,6 +532,108 @@ pub enum ReportCommands {
         /// Optional short withdrawal reason
         #[arg(long)]
         reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DesignCommands {
+    /// Scan the local IC project directory and scaffold a ChipHub V2 `openic.design.json` (non-destructive)
+    Init {
+        /// Project root directory (defaults to current directory)
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Optional lowercase manifest ID (`[a-z][a-z0-9._-]*`)
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Design domain (`analog`, `mixed`, `digital`, `rf`, `memory`, `stdcell`, `photonics`)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Open-source process/PDK name (e.g. `SKY130A`, `IHP SG13G2`, `OpenPDK mock180`)
+        #[arg(long)]
+        process: Option<String>,
+        /// Explicit SPDX open-source license (e.g. `Apache-2.0`, `MIT`, `CERN-OHL-S-2.0`)
+        #[arg(long)]
+        license: Option<String>,
+        /// Top entry cell/module name
+        #[arg(long)]
+        entry: Option<String>,
+        /// Write to `.openic/designs/<id>/openic.design.json` (for multi-design mono-repos)
+        #[arg(long)]
+        mono: bool,
+        /// Also scaffold `.openic/challenge/spec.yaml` and `.openic/challenge/TASK.md` for in-page community challenges
+        #[arg(long)]
+        with_challenge: bool,
+        /// Optional target challenge/paper UID this design solves (auto-detected from `.oic/current_run.json` when omitted)
+        #[arg(long = "solves")]
+        solves_challenge: Option<String>,
+        /// Overwrite an existing `openic.design.json`
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Validate `openic.design.json` locally (V2 schema, DAG hierarchy, exact-case files, zero symlinks/LFS, commercial PDK redaction, Git push status)
+    Check {
+        /// Path to `openic.design.json` (defaults to `./openic.design.json`)
+        #[arg(default_value = "openic.design.json")]
+        manifest: PathBuf,
+        /// Repository root directory (defaults to current directory)
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+
+    /// Publish or update your pushed GitHub open-source IC project on OpenIC ChipHub (auto-reads local git origin + 40-char HEAD SHA)
+    Publish {
+        /// Path to `openic.design.json` (defaults to `./openic.design.json`)
+        #[arg(default_value = "openic.design.json")]
+        manifest: PathBuf,
+        /// Repository root directory (defaults to current directory)
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Explicit GitHub commit tree URL (`https://github.com/<login>/<repo>/tree/<40-sha>[/<subpath>]`; auto-inferred from git when omitted)
+        #[arg(long)]
+        repo_url: Option<String>,
+        /// Optional target challenge/paper UID this design solves
+        #[arg(long = "solves")]
+        solves_challenge: Option<String>,
+        /// Allow publishing even if local git working tree has uncommitted edits (make sure the target commit SHA is already pushed!)
+        #[arg(long)]
+        allow_dirty: bool,
+    },
+
+    /// List published ChipHub community designs (`--mine` for your own designs)
+    Ls {
+        /// Show only designs published by the currently authenticated GitHub user
+        #[arg(long)]
+        mine: bool,
+    },
+
+    /// Inspect a published ChipHub community design by ID (`chub-...`) or manifest ID
+    Inspect {
+        id: String,
+    },
+
+    /// Withdraw your published design from ChipHub (your GitHub repository remains untouched)
+    #[command(visible_alias = "rm", alias = "retract")]
+    Withdraw {
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SchematicCommands {
+    /// Print the official OpenIC ChipViewer Schematic JSON (`*.sch.json`) specification & Virtuoso drawing rules for AI Agents
+    Spec,
+
+    /// Validate a ChipViewer schematic JSON (`*.sch.json`) locally (schema, embedded pdkStyle, hit-boxes, redaction, and optional netlist subcircuit coverage)
+    Check {
+        /// Path to the schematic JSON file (e.g. `schematics/top.sch.json`)
+        file: PathBuf,
+        /// Optional SPICE/Spectre netlist file(s) to cross-check subcircuit coverage
+        #[arg(short = 'n', long = "netlist")]
+        netlists: Vec<PathBuf>,
     },
 }
 

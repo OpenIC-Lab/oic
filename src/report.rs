@@ -140,6 +140,10 @@ pub fn init_directory(
 }
 
 pub fn check_markdown(text: &str) -> Result<Vec<Violation>, OicError> {
+    check_markdown_with_options(text, false)
+}
+
+pub fn check_markdown_with_options(text: &str, open_pdk: bool) -> Result<Vec<Violation>, OicError> {
     if text.trim().is_empty()
         || Regex::new(r"(?m)^\s*\{\{[^{}\n]+\}\}\s*$")
             .unwrap()
@@ -149,10 +153,18 @@ pub fn check_markdown(text: &str) -> Result<Vec<Violation>, OicError> {
             "Fill in the Markdown report and replace template placeholders".into(),
         ));
     }
-    Ok(redact::scan_text("report.md", text))
+    Ok(if open_pdk {
+        redact::scan_open_pdk_text("report.md", text)
+    } else {
+        redact::scan_text("report.md", text)
+    })
 }
 
 pub fn check_directory(dir: &Path) -> Result<Vec<Violation>, OicError> {
+    check_directory_with_options(dir, false)
+}
+
+pub fn check_directory_with_options(dir: &Path, open_pdk: bool) -> Result<Vec<Violation>, OicError> {
     // Accept the generated directory or its parent when unambiguous.
     let read_dir = |p: &Path| {
         fs::read_dir(p).map_err(|e| OicError::General(format!("Read {}: {e}", p.display())))
@@ -193,17 +205,39 @@ pub fn check_directory(dir: &Path) -> Result<Vec<Violation>, OicError> {
             continue;
         }
         if path == root.join("meta.json") && path.is_file() {
-            violations.extend(redact::scan_text("meta.json", &read(&path)?));
+            violations.extend(if open_pdk {
+                redact::scan_open_pdk_text("meta.json", &read(&path)?)
+            } else {
+                redact::scan_text("meta.json", &read(&path)?)
+            });
         } else if path == root.join("assets") && path.is_dir() {
             for asset in read_dir(&path)? {
                 let p = asset.map_err(|e| OicError::General(e.to_string()))?.path();
                 if p.is_symlink() || !p.is_file() {
                     return Err(OicError::General(
-                        "Only regular image files are supported in assets/".into(),
+                        "Only regular files are supported in assets/".into(),
                     ));
                 }
                 if let Some(v) = redact::check_waveform_filename(&p) {
-                    violations.push(v);
+                    let allow_open_asset = open_pdk
+                        && p.file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|n| {
+                                let l = n.to_ascii_lowercase();
+                                l.ends_with(".sch.json")
+                                    || l.ends_with(".schematic.json")
+                                    || l.ends_with(".chipviewer.json")
+                                    || l.ends_with(".sch")
+                                    || l.ends_with(".gds")
+                                    || l.ends_with(".oas")
+                                    || l.ends_with(".mag")
+                                    || l.ends_with(".raw")
+                                    || l.ends_with(".csv")
+                            })
+                            .unwrap_or(false);
+                    if !allow_open_asset {
+                        violations.push(v);
+                    }
                 }
                 assets.push(p);
             }
@@ -215,7 +249,7 @@ pub fn check_directory(dir: &Path) -> Result<Vec<Violation>, OicError> {
         }
     }
     let md = read(&root.join("report.md"))?;
-    violations.extend(check_markdown(&md)?);
+    violations.extend(check_markdown_with_options(&md, open_pdk)?);
     let image = Regex::new(r"!\[[^\]]*\]\((?:\./)?(assets/[^)]+)\)").unwrap();
     for m in image.captures_iter(&md) {
         if !assets.contains(&root.join(&m[1])) {

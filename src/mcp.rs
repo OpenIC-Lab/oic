@@ -18,7 +18,9 @@ use crate::config::{
     find_workspace_run, render_readonly_plan_markdown, stop_ping_daemon,
     write_readonly_plan_markdown, write_workspace_plan,
 };
+use crate::design;
 use crate::report::{self, ReportLinks};
+use crate::schematic;
 use crate::harness::{
     poll_and_sync_workspace, sync_workspace_ping_if_due, AGENT_PING_INTERVAL_MS,
 };
@@ -593,6 +595,140 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
             let result = api.withdraw_report(&id, input.reason.as_deref()).map_err(|e| e.to_string())?;
             Ok(format!("Withdrew {} from OpenIC. GitHub files are unchanged.", result.report.id))
         }
+        "oic_design_init" => {
+            let root = args
+                .get("root")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let res = design::init_design_workspace(design::DesignInitOptions {
+                root,
+                id: args.get("id").and_then(|v| v.as_str()).map(str::to_string),
+                name: args.get("name").and_then(|v| v.as_str()).map(str::to_string),
+                kind: args.get("kind").and_then(|v| v.as_str()).map(str::to_string),
+                process: args.get("process").and_then(|v| v.as_str()).map(str::to_string),
+                license: args.get("license").and_then(|v| v.as_str()).map(str::to_string),
+                entry: args.get("entry").and_then(|v| v.as_str()).map(str::to_string),
+                mono: args.get("mono").and_then(|v| v.as_bool()).unwrap_or(false),
+                with_challenge: args.get("withChallenge").and_then(|v| v.as_bool()).unwrap_or(false),
+                solves_challenge: args.get("solvesChallenge").and_then(|v| v.as_str()).map(str::to_string),
+                force: args.get("force").and_then(|v| v.as_bool()).unwrap_or(false),
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&res).unwrap_or_default())
+        }
+        "oic_design_check" => {
+            let manifest = args
+                .get("manifest")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("openic.design.json"));
+            let root = args
+                .get("root")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let login = api.whoami().ok().map(|u| u.login);
+            let (rep, viols) = design::check_design_manifest(&manifest, &root, login.as_deref())
+                .map_err(|e| e.to_string())?;
+            if !viols.is_empty() {
+                return Err(format!("Redaction blocked sensitive content: {}", viols[0].message));
+            }
+            Ok(serde_json::to_string_pretty(&rep).unwrap_or_default())
+        }
+        "oic_design_publish" => {
+            let manifest = args
+                .get("manifest")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("openic.design.json"));
+            let root = args
+                .get("root")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let allow_dirty = args.get("allowDirty").and_then(|v| v.as_bool()).unwrap_or(false);
+            let user = api.whoami().map_err(|e| e.to_string())?;
+            let (rep, viols) = design::check_design_manifest(&manifest, &root, Some(&user.login))
+                .map_err(|e| e.to_string())?;
+            if !viols.is_empty() {
+                return Err(format!("Redaction blocked sensitive content: {}", viols[0].message));
+            }
+            if !rep.passed {
+                return Err(format!("Manifest check failed: {}", rep.errors.join("; ")));
+            }
+            let repo_url = if let Some(explicit) = args
+                .get("repoUrl")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                explicit.to_string()
+            } else {
+                let git = rep
+                    .git
+                    .as_ref()
+                    .ok_or_else(|| "Push to your public GitHub repository first or pass repoUrl".to_string())?;
+                if (git.is_dirty || git.head_pushed == Some(false)) && !allow_dirty {
+                    return Err("Commit and push reviewed files to GitHub before publishing to ChipHub.".into());
+                }
+                if !git.owner.eq_ignore_ascii_case(&user.login) && user.role != "admin" {
+                    return Err(format!("Repository owner @{} must match authenticated user @{}", git.owner, user.login));
+                }
+                git.tree_url.clone()
+            };
+            let manifest_raw = std::fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
+            let parsed: Value = serde_json::from_str(manifest_raw.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+            let task_md = parsed
+                .get("challenge")
+                .and_then(|c| c.get("task"))
+                .and_then(Value::as_str)
+                .and_then(|rel| std::fs::read_to_string(root.join(rel)).ok());
+            let solves = args.get("solvesChallenge").and_then(|v| v.as_str());
+            let rec = api
+                .publish_chip_hub_design(&repo_url, &manifest_raw, task_md.as_deref(), solves)
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "Published {} ({}) -> {}/chiphub?block={}",
+                rec.id,
+                rec.name,
+                api.base_url.trim_end_matches('/'),
+                rec.id
+            ))
+        }
+        "oic_design_withdraw" => {
+            let id = args
+                .get("designId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("designId required")?;
+            api.withdraw_chip_hub_design(id).map_err(|e| e.to_string())?;
+            Ok(format!("Withdrew {} from OpenIC ChipHub. GitHub repository is unchanged.", id))
+        }
+        "oic_schematic_spec" => Ok(schematic::SCHEMATIC_SPEC_MARKDOWN.to_string()),
+        "oic_schematic_check" => {
+            let file = args
+                .get("file")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .ok_or("file path required")?;
+            let netlists: Vec<std::path::PathBuf> = args
+                .get("netlists")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(std::path::PathBuf::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (rep, viols) =
+                schematic::check_schematic_json(&file, &netlists).map_err(|e| e.to_string())?;
+            if !viols.is_empty() {
+                return Err(format!("Redaction blocked sensitive content: {}", viols[0].message));
+            }
+            Ok(serde_json::to_string_pretty(&rep).unwrap_or_default())
+        }
         "oic_cli_version" => {
             let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
             let outcome = crate::updater::run_explicit_update(
@@ -841,6 +977,79 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "reportId": { "type": "string", "description": "OpenIC report ID or run ID. Defaults to the active workspace run" },
                     "reason": { "type": "string", "description": "Optional concise withdrawal reason" }
+                }
+            }
+        },
+        {
+            "name": "oic_design_init",
+            "description": "Scan a local open-source IC project directory and scaffold a ChipHub V2 openic.design.json (and optional .openic/challenge template). Works independently of leaderboard runs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "default": "." },
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["analog", "mixed", "digital", "rf", "memory", "stdcell", "photonics"] },
+                    "process": { "type": "string" },
+                    "license": { "type": "string" },
+                    "entry": { "type": "string" },
+                    "mono": { "type": "boolean" },
+                    "withChallenge": { "type": "boolean" },
+                    "solvesChallenge": { "type": "string" },
+                    "force": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "oic_design_check",
+            "description": "Validate openic.design.json offline (V2 schema, DAG hierarchy, exact-case files, zero symlinks/LFS, commercial PDK redaction, Git push readiness).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "manifest": { "type": "string", "default": "openic.design.json" },
+                    "root": { "type": "string", "default": "." }
+                }
+            }
+        },
+        {
+            "name": "oic_design_publish",
+            "description": "Publish or update a verified, pushed GitHub open-source IC project on OpenIC ChipHub. Requires user confirmation before pushing to GitHub; never requests GitHub credentials.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "manifest": { "type": "string", "default": "openic.design.json" },
+                    "root": { "type": "string", "default": "." },
+                    "repoUrl": { "type": "string", "description": "Optional explicit https://github.com/<login>/<repo>/tree/<40-sha>[/<subpath>] URL (auto-inferred from git when omitted)" },
+                    "solvesChallenge": { "type": "string" },
+                    "allowDirty": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "oic_design_withdraw",
+            "description": "Withdraw a published design from ChipHub only; the GitHub repository remains unchanged.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["designId"],
+                "properties": {
+                    "designId": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "oic_schematic_spec",
+            "description": "Return the official OpenIC ChipViewer Schematic JSON (*.sch.json) specification and Virtuoso analog/mixed-signal drawing rules so you can synthesize interactive schematics directly from SPICE/Spectre netlists.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "oic_schematic_check",
+            "description": "Validate a generated ChipViewer schematic JSON (*.sch.json) locally for TedBrain DbLoadPayload integrity, embedded pdkStyle, hierarchical openicHitBoxes, zero commercial PDK leaks, and subcircuit coverage against source netlists.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                    "file": { "type": "string" },
+                    "netlists": { "type": "array", "items": { "type": "string" } }
                 }
             }
         },

@@ -1,6 +1,7 @@
 mod cli;
 mod client;
 mod config;
+mod design;
 mod e2ee;
 mod report;
 mod harness;
@@ -9,6 +10,7 @@ mod models;
 mod migration;
 mod output;
 mod redact;
+mod schematic;
 mod telemetry;
 mod updater;
 
@@ -23,8 +25,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{CommandFactory, Parser};
 
 use crate::cli::{
-    AgentCommands, Cli, Commands, ContextCommands, LegalCommands, OutputFormat, PaperCommands,
-    PingArgs, PlanCommands, ReportCommands, RunCommands, ShareCommands, TeamCommands,
+    AgentCommands, Cli, Commands, ContextCommands, DesignCommands, LegalCommands, OutputFormat,
+    PaperCommands, PingArgs, PlanCommands, ReportCommands, RunCommands, SchematicCommands,
+    ShareCommands, TeamCommands,
 };
 use crate::client::ApiClient;
 use crate::config::{
@@ -1752,19 +1755,19 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     println!("{}", dir.display());
                 }
             }
-            ReportCommands::Check { dir, md, metrics, waveform, remote } => {
+            ReportCommands::Check { dir, md, metrics, waveform, open_pdk, remote } => {
                 if remote {
                     return Err(OicError::General(
                         "Report checks are local only. Remove --remote. No files were sent.".into(),
                     ));
                 }
                 let violations = if let Some(path) = dir {
-                    report::check_directory(&path)?
+                    report::check_directory_with_options(&path, open_pdk)?
                 } else {
                     let arg = md.ok_or_else(|| OicError::General(
                         "Pass --dir <REPORT_DIRECTORY> or --md <MARKDOWN_FILE>".into(),
                     ))?;
-                    validate_report_inputs(&arg, metrics.as_deref(), &waveform)?
+                    validate_report_inputs(&arg, metrics.as_deref(), &waveform, open_pdk)?
                 };
                 if !violations.is_empty() {
                     if cli.format == OutputFormat::Json {
@@ -1774,9 +1777,13 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     return Err(OicError::Redaction(violations.len(), violations));
                 }
                 if cli.format == OutputFormat::Json {
-                    print_json(&serde_json::json!({"passed":true,"localOnly":true,"violations":[]}))?;
+                    print_json(&serde_json::json!({"passed":true,"localOnly":true,"openPdk":open_pdk,"violations":[]}))?;
                 } else if !cli.quiet {
-                    eprintln!("Local text and filename checks passed. Review image contents and publication rights separately.");
+                    if open_pdk {
+                        eprintln!("Local open-PDK report checks passed (commercial PDK / host path / secret / poisoning guards clear). Review image contents and publication rights separately.");
+                    } else {
+                        eprintln!("Local text and filename checks passed. Review image contents and publication rights separately.");
+                    }
                 }
             }
             ReportCommands::Pr { .. } => {
@@ -1871,6 +1878,308 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     print_json(&result)?;
                 } else {
                     println!("{}", result.report.id);
+                }
+            }
+        },
+
+        Commands::Design { action } => match action {
+            DesignCommands::Init {
+                root,
+                id,
+                name,
+                kind,
+                process,
+                license,
+                entry,
+                mono,
+                with_challenge,
+                solves_challenge,
+                force,
+            } => {
+                let res = design::init_design_workspace(design::DesignInitOptions {
+                    root,
+                    id,
+                    name,
+                    kind,
+                    process,
+                    license,
+                    entry,
+                    mono,
+                    with_challenge,
+                    solves_challenge,
+                    force,
+                })?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&res)?;
+                } else if cli.quiet {
+                    println!("{}", res.manifest_path);
+                } else {
+                    println!("Manifest:   {}", res.manifest_path);
+                    println!("Design ID:  {} ({} · {})", res.design_id, res.profile, res.kind);
+                    println!("Entry:      {}", res.entry_name);
+                    println!("Views:      {} (modules: {})", res.view_count, res.module_count);
+                    if !res.solves_challenge.is_empty() {
+                        println!("Solves:     {}", res.solves_challenge);
+                    }
+                    if !res.challenge_files.is_empty() {
+                        println!("Challenge:  {}", res.challenge_files.join(", "));
+                    }
+                    for n in &res.notes {
+                        eprintln!("Next: {n}");
+                    }
+                }
+            }
+            DesignCommands::Check { manifest, root } => {
+                let expected_login = api.whoami().ok().map(|u| u.login);
+                let (rep, violations) =
+                    design::check_design_manifest(&manifest, &root, expected_login.as_deref())?;
+                if !violations.is_empty() {
+                    if cli.format == OutputFormat::Json {
+                        emit_violations_stderr(&violations, OutputFormat::Json);
+                        return Err(OicError::Redaction(violations.len(), Vec::new()));
+                    }
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&rep)?;
+                } else if cli.quiet {
+                    if rep.passed {
+                        println!("{}", rep.design_id);
+                    }
+                } else {
+                    println!(
+                        "{}  {} 个视图，{} 条路径，{} 个模块。{}",
+                        rep.design_id,
+                        rep.view_count,
+                        rep.path_count,
+                        rep.module_count,
+                        if rep.passed { "清单结构与本地文件校验通过。" } else { "校验未通过。" }
+                    );
+                    if let Some(ref g) = rep.git {
+                        println!(
+                            "Git:        {} (dirty={}, pushed={})",
+                            g.tree_url,
+                            g.is_dirty,
+                            g.head_pushed
+                                .map(|b| b.to_string())
+                                .unwrap_or_else(|| "unknown".into())
+                        );
+                    }
+                    for w in &rep.warnings {
+                        eprintln!("Warning: {w}");
+                    }
+                    for e in &rep.errors {
+                        eprintln!("Error:   {e}");
+                    }
+                }
+                if !rep.passed {
+                    return Err(OicError::General(format!(
+                        "Design check failed with {} error(s)",
+                        rep.errors.len()
+                    )));
+                }
+            }
+            DesignCommands::Publish {
+                manifest,
+                root,
+                repo_url,
+                solves_challenge,
+                allow_dirty,
+            } => {
+                let user = api.whoami()?;
+                let (rep, violations) =
+                    design::check_design_manifest(&manifest, &root, Some(&user.login))?;
+                if !violations.is_empty() {
+                    if cli.format == OutputFormat::Json {
+                        emit_violations_stderr(&violations, OutputFormat::Json);
+                        return Err(OicError::Redaction(violations.len(), Vec::new()));
+                    }
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+                if !rep.passed {
+                    for e in &rep.errors {
+                        eprintln!("Error: {e}");
+                    }
+                    return Err(OicError::General(format!(
+                        "Cannot publish: openic.design.json failed {} validation check(s)",
+                        rep.errors.len()
+                    )));
+                }
+
+                let resolved_repo_url = if let Some(explicit) = repo_url
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    explicit
+                } else {
+                    let git = rep.git.as_ref().ok_or_else(|| {
+                        OicError::General(
+                            "Could not infer GitHub repository from local git origin. Push to your GitHub repo first or pass --repo-url https://github.com/<login>/<repo>/tree/<40-sha>.".into(),
+                        )
+                    })?;
+                    if git.is_dirty && !allow_dirty {
+                        return Err(OicError::General(
+                            "Local git working tree has uncommitted changes. Commit and `git push` your reviewed files first (or pass --allow-dirty if HEAD is already pushed).".into(),
+                        ));
+                    }
+                    if git.head_pushed == Some(false) && !allow_dirty {
+                        return Err(OicError::General(format!(
+                            "Local HEAD {} is not yet pushed to origin. Run `git push` first so OpenIC ChipHub can read the pinned commit.",
+                            &git.commit_sha[..8]
+                        )));
+                    }
+                    if !git.owner.eq_ignore_ascii_case(&user.login) && user.role != "admin" {
+                        return Err(OicError::General(format!(
+                            "Repository owner @{} does not match authenticated OpenIC GitHub user @{}. Publish only repositories under your own GitHub account.",
+                            git.owner, user.login
+                        )));
+                    }
+                    git.tree_url.clone()
+                };
+
+                let manifest_raw = fs::read_to_string(&manifest)
+                    .map_err(|e| OicError::General(format!("read {}: {e}", manifest.display())))?;
+                let parsed: serde_json::Value = serde_json::from_str(manifest_raw.trim_start_matches('\u{feff}'))
+                    .map_err(|e| OicError::General(format!("parse manifest JSON: {e}")))?;
+                let task_md = parsed
+                    .get("challenge")
+                    .and_then(|c| c.get("task"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|rel| fs::read_to_string(root.join(rel)).ok());
+
+                let rec = api.publish_chip_hub_design(
+                    &resolved_repo_url,
+                    &manifest_raw,
+                    task_md.as_deref(),
+                    solves_challenge.as_deref(),
+                )?;
+                let chiphub_url = format!("{}/chiphub?block={}", host.trim_end_matches('/'), rec.id);
+                if !cli.quiet {
+                    eprintln!("Published open-source design {} ({}) to OpenIC ChipHub!", rec.id, rec.name);
+                    eprintln!("ChipHub URL: {chiphub_url}");
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "design": rec,
+                        "url": chiphub_url,
+                    }))?;
+                } else {
+                    println!("{}", rec.id);
+                }
+            }
+            DesignCommands::Ls { mine } => {
+                let items = api.list_chip_hub_designs(mine)?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&items)?;
+                } else if cli.quiet {
+                    for d in items {
+                        println!("{}", d.id);
+                    }
+                } else {
+                    let rows: Vec<Vec<String>> = items
+                        .into_iter()
+                        .map(|d| {
+                            vec![
+                                d.id,
+                                d.name,
+                                d.kind,
+                                d.process,
+                                format!("@{}", d.author_login),
+                                if d.has_challenge { "yes".into() } else { "-".into() },
+                                format!("{}/{}", d.repo_owner, d.repo_name),
+                            ]
+                        })
+                        .collect();
+                    print_table(
+                        &["DESIGN ID", "NAME", "KIND", "PROCESS", "AUTHOR", "CHALLENGE", "REPO"],
+                        &rows,
+                    );
+                }
+            }
+            DesignCommands::Inspect { id } => {
+                let d = api.inspect_chip_hub_design(&id)?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&d)?;
+                } else if cli.quiet {
+                    println!("{}", d.id);
+                } else {
+                    println!("Design ID:   {}", d.id);
+                    println!("Name:        {} ({} · {})", d.name, d.profile, d.kind);
+                    println!("Author:      @{}", d.author_login);
+                    println!("Process:     {}", if d.process.is_empty() { "-" } else { &d.process });
+                    println!("License:     {}", d.license);
+                    println!("Source:      {}", d.source_url);
+                    println!("ChipHub URL: {}/chiphub?block={}", host.trim_end_matches('/'), d.id);
+                    if !d.parent_challenge_uid.is_empty() {
+                        println!("Solves:      {}", d.parent_challenge_uid);
+                    }
+                    if d.has_challenge {
+                        println!("Challenge:   Attached (in-page community challenge)");
+                    }
+                }
+            }
+            DesignCommands::Withdraw { id } => {
+                api.withdraw_chip_hub_design(&id)?;
+                if !cli.quiet {
+                    eprintln!("Withdrew {} from OpenIC ChipHub. Your GitHub repository is unchanged.", id);
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({"ok": true, "id": id}))?;
+                } else {
+                    println!("{id}");
+                }
+            }
+        },
+
+        Commands::Schematic { action } => match action {
+            SchematicCommands::Spec => {
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "format": "chipviewer-json",
+                        "schema": "chip-viewer.pdk-style/1",
+                        "markdown": schematic::SCHEMATIC_SPEC_MARKDOWN,
+                    }))?;
+                } else {
+                    print!("{}", schematic::SCHEMATIC_SPEC_MARKDOWN);
+                }
+            }
+            SchematicCommands::Check { file, netlists } => {
+                let (rep, violations) = schematic::check_schematic_json(&file, &netlists)?;
+                if !violations.is_empty() {
+                    if cli.format == OutputFormat::Json {
+                        emit_violations_stderr(&violations, OutputFormat::Json);
+                        return Err(OicError::Redaction(violations.len(), Vec::new()));
+                    }
+                    return Err(OicError::Redaction(violations.len(), violations));
+                }
+                if cli.format == OutputFormat::Json {
+                    print_json(&rep)?;
+                } else if cli.quiet {
+                    if rep.passed {
+                        println!("{}", rep.top_cell);
+                    }
+                } else {
+                    println!(
+                        "{}  top={} · {} 个单元 · {} 图元 · {} 双击热区 · pdkStyle={}",
+                        rep.path,
+                        if rep.top_cell.is_empty() { "-" } else { &rep.top_cell },
+                        rep.cell_count,
+                        rep.total_shapes,
+                        rep.total_hit_boxes,
+                        if rep.has_embedded_pdk_style { &rep.pdk_style_name } else { "default" }
+                    );
+                    for w in &rep.warnings {
+                        eprintln!("Warning: {w}");
+                    }
+                    for e in &rep.errors {
+                        eprintln!("Error:   {e}");
+                    }
+                }
+                if !rep.passed {
+                    return Err(OicError::General(format!(
+                        "Schematic JSON check failed with {} error(s)",
+                        rep.errors.len()
+                    )));
                 }
             }
         },
@@ -2234,6 +2543,7 @@ fn validate_report_inputs(
     md_arg: &str,
     metrics_path: Option<&Path>,
     waveforms: &[std::path::PathBuf],
+    open_pdk: bool,
 ) -> Result<Vec<Violation>, OicError> {
     let report_md = read_file_or_stdin(md_arg)?;
     let metrics_raw = if let Some(mp) = metrics_path {
@@ -2249,9 +2559,13 @@ fn validate_report_inputs(
         String::new()
     };
 
-    let mut violations = report::check_markdown(&report_md)?;
+    let mut violations = report::check_markdown_with_options(&report_md, open_pdk)?;
     if !metrics_raw.is_empty() {
-        violations.extend(redact::scan_text("metrics.json", &metrics_raw));
+        violations.extend(if open_pdk {
+            redact::scan_open_pdk_text("metrics.json", &metrics_raw)
+        } else {
+            redact::scan_text("metrics.json", &metrics_raw)
+        });
     }
     for wf in waveforms {
         if let Some(v) = redact::check_waveform_filename(wf) {

@@ -721,6 +721,48 @@ pub struct TeamSquadInfo {
     pub plan: Option<PaperSquadPlan>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChipHubDesignRecord {
+    pub id: String,
+    #[serde(default)]
+    pub author_login: String,
+    #[serde(default)]
+    pub repo_owner: String,
+    #[serde(default)]
+    pub repo_name: String,
+    #[serde(default)]
+    pub commit_sha: String,
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default)]
+    pub manifest_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub process: String,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub has_challenge: bool,
+    #[serde(default)]
+    pub challenge_uid: String,
+    #[serde(default)]
+    pub parent_challenge_uid: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
