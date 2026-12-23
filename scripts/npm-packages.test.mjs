@@ -167,6 +167,22 @@ test("prepareNpmPackages generates 8 sub-packages before main @openic/oic and ex
     assert.equal(mainPkg.optionalDependencies["@openic/oic-linux-x64-musl"], cargoVer);
     assert.equal(mainPkg.optionalDependencies["@openic/oic-darwin-arm64"], cargoVer);
     assert.equal(mainPkg.optionalDependencies["@openic/oic-win32-x64"], cargoVer);
+    assert.ok(mainPkg.files.includes("SHA256SUMS"));
+    assert.ok(mainPkg.files.includes("scripts"));
+
+    const bundledSums = fs.readFileSync(
+      path.join(outDir, "packages", "oic", "SHA256SUMS"),
+      "utf8"
+    );
+    assert.equal(bundledSums.trim().split("\n").length, 8);
+    assert.ok(bundledSums.includes("oic-linux-x86_64-gnu"));
+    assert.ok(bundledSums.includes("oic-windows-aarch64.exe"));
+    assert.ok(
+      fs.existsSync(path.join(outDir, "packages", "oic", "scripts", "install.sh"))
+    );
+    assert.ok(
+      fs.existsSync(path.join(outDir, "packages", "oic", "scripts", "install.ps1"))
+    );
 
     const linuxGnuPkg = JSON.parse(
       fs.readFileSync(

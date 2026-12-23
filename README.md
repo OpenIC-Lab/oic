@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="#安装"><strong>安装 oic →</strong></a> &nbsp; · &nbsp;
+  <a href="#安装与更新"><strong>安装 oic →</strong></a> &nbsp; · &nbsp;
   <a href="#快速开始"><strong>接入第一道挑战 →</strong></a> &nbsp; · &nbsp;
   <a href="#命令参考"><strong>查阅命令 →</strong></a>
 </p>
@@ -30,30 +30,39 @@
 | :--- | :--- | :--- |
 | 浏览论文指标、导出任务、认领挑战 | 接入 MCP 与 Hooks，协调模块分工和阶段进展 | 初始化报告模板、运行脱敏检查、提交报告链接 |
 
-## 安装
+## 安装与更新
 
-**npm（推荐，macOS / Linux / Windows，支持国内镜像加速）**
+**方式 1：npm 安装 / 更新（推荐，macOS / Linux / Windows，支持国内镜像加速）**
 
 ```bash
-npm i -g @openic/oic
+npm i -g @openic/oic@latest
 
 # 中国大陆镜像加速（npmmirror）
-npm i -g @openic/oic --registry=https://registry.npmmirror.com
+npm i -g @openic/oic@latest --registry=https://registry.npmmirror.com
 ```
 
-**Linux / macOS（一键脚本）**
+**方式 2：无 npm 环境 — 一键脚本（自动走 `npmmirror` / `jsDelivr` npm CDN，不依赖 Node.js 与 GitHub）**
 
 ```bash
-curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
-```
+# Linux / macOS（自动优先走国内 npmmirror CDN → jsDelivr npm CDN → GitHub Releases）
+curl -fsSL https://openic.tech/oic/install.sh | sh
 
-**Windows PowerShell（一键脚本）**
+# 也可直接通过 jsDelivr npm CDN 拉取安装脚本（或指定 OIC_DOWNLOAD_SOURCE=npmmirror|jsdelivr|github）
+curl -fsSL https://cdn.jsdelivr.net/npm/@openic/oic@latest/scripts/install.sh | sh
+```
 
 ```powershell
-irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
+# Windows PowerShell（自动走 npmmirror CDN → jsDelivr npm CDN → GitHub Releases）
+irm https://openic.tech/oic/install.ps1 | iex
 ```
 
-npm 包与安装脚本均会自动按平台、架构及 `glibc`/`musl` 选择对应原生预编译二进制。也可在 **[GitHub Releases](https://github.com/OpenIC-Lab/oic/releases/latest)** 下载二进制与 `SHA256SUMS`，或查看下方的[源码构建与平台说明](#源码构建与平台说明)。
+**方式 3：已安装 `oic` 直接原地更新**
+
+```bash
+oic update
+```
+
+`oic update`（及自动更新）同样优先通过 `npmmirror` / `jsDelivr` npm CDN 通道校验下载，国内网络无需直连 GitHub；如当前为 npm 安装则自动调用或提示对应包管理器升级命令。也可在 **[GitHub Releases](https://github.com/OpenIC-Lab/oic/releases/latest)** 下载二进制与 `SHA256SUMS`，或查看下方的[源码构建与平台说明](#源码构建与平台说明)。
 
 ## 快速开始
 

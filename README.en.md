@@ -22,29 +22,33 @@
 
 ## Installation & Cross-Platform Build Scripts
 
-### 1. Install via npm (Recommended, All Platforms)
+### 1. Install or Update via npm (Recommended, All Platforms)
 
 ```bash
 # Official npm registry (auto-selects native binary via optionalDependencies)
-npm i -g @openic/oic
+npm i -g @openic/oic@latest
 
 # China mainland mirror (npmmirror)
-npm i -g @openic/oic --registry=https://registry.npmmirror.com
+npm i -g @openic/oic@latest --registry=https://registry.npmmirror.com
 ```
 
-### 2. One-Line Binary Install
+### 2. Zero-npm One-Line Install / Update (via npm CDN Channels, No Node.js or GitHub Required)
 
 ```bash
-# Linux (auto-detects glibc vs musl & x86_64 vs arm64) & macOS (from Latest Release)
-curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
+# Linux (auto-detects glibc vs musl & x86_64 vs arm64) & macOS
+# Automatically downloads via npmmirror CDN -> jsDelivr npm CDN -> GitHub Releases:
+curl -fsSL https://openic.tech/oic/install.sh | sh
+
+# Alternate jsDelivr npm CDN script URL (override channel with OIC_DOWNLOAD_SOURCE=npmmirror|jsdelivr|github):
+curl -fsSL https://cdn.jsdelivr.net/npm/@openic/oic@latest/scripts/install.sh | sh
 ```
 
 ```powershell
-# Windows PowerShell (x86_64 / ARM64, from Latest Release)
-irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
+# Windows PowerShell (x86_64 / ARM64; npmmirror CDN -> jsDelivr npm CDN -> GitHub Releases)
+irm https://openic.tech/oic/install.ps1 | iex
 ```
 
-> Or download prebuilt binaries and `SHA256SUMS` directly from the [Latest GitHub Release](https://github.com/OpenIC-Lab/oic/releases/latest).
+> Already installed? Run `oic update` (supports `npmmirror` / `jsDelivr` npm CDN fallback automatically), or download binaries and `SHA256SUMS` from the [Latest GitHub Release](https://github.com/OpenIC-Lab/oic/releases/latest).
 
 ### 3. Build from Source via Included Scripts
 

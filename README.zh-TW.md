@@ -22,29 +22,33 @@
 
 ## 安裝與跨平台編譯
 
-### 1. 透過 npm 安裝（推薦，支援各平台與鏡像加速）
+### 1. 透過 npm 安裝 / 更新（推薦，支援各平台與鏡像加速）
 
 ```bash
 # 官方 npm registry（透過 optionalDependencies 自動選擇原生執行檔）
-npm i -g @openic/oic
+npm i -g @openic/oic@latest
 
 # 中國大陸鏡像加速（npmmirror）
-npm i -g @openic/oic --registry=https://registry.npmmirror.com
+npm i -g @openic/oic@latest --registry=https://registry.npmmirror.com
 ```
 
-### 2. 一鍵安裝預編譯執行檔
+### 2. 無 npm 環境一鍵安裝 / 更新（自動走 npm CDN 通道，免 Node.js 與 GitHub）
 
 ```bash
-# Linux (自動辨識 glibc / musl 與 x86_64 / arm64) & macOS（直接拉取最新 Release）
-curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
+# Linux (自動辨識 glibc / musl 與 x86_64 / arm64) & macOS
+# 自動依序走 npmmirror CDN → jsDelivr npm CDN → GitHub Releases：
+curl -fsSL https://openic.tech/oic/install.sh | sh
+
+# 亦可直接透過 jsDelivr npm CDN 取得腳本（支援 OIC_DOWNLOAD_SOURCE=npmmirror|jsdelivr|github）
+curl -fsSL https://cdn.jsdelivr.net/npm/@openic/oic@latest/scripts/install.sh | sh
 ```
 
 ```powershell
-# Windows PowerShell (x86_64 / ARM64，直接拉取最新 Release)
-irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
+# Windows PowerShell (x86_64 / ARM64；npmmirror CDN → jsDelivr npm CDN → GitHub Releases)
+irm https://openic.tech/oic/install.ps1 | iex
 ```
 
-> 亦可直接前往 [GitHub Releases 最新版頁面](https://github.com/OpenIC-Lab/oic/releases/latest) 手動下載對應平台的預編譯執行檔與 `SHA256SUMS` 校驗檔。
+> 已安裝 `oic` 可直接執行 `oic update`（內建 `npmmirror` / `jsDelivr` npm CDN 多通道校驗更新），亦可前往 [GitHub Releases 最新版頁面](https://github.com/OpenIC-Lab/oic/releases/latest) 手動下載。
 
 ### 3. 使用儲存庫編譯腳本從原始碼建置
 

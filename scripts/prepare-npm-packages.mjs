@@ -14,6 +14,7 @@
  *     [--allow-missing]
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -220,6 +221,7 @@ export function prepareNpmPackages({
   const mainPkgName = formatPkgName(cleanScope, "oic");
   const optionalDependencies = {};
   const publishOrder = [];
+  const sha256Lines = [];
 
   for (const target of TARGETS) {
     const srcBinary = path.join(absArtifacts, target.artifact);
@@ -233,6 +235,12 @@ export function prepareNpmPackages({
     if (!stat.isFile() || stat.size === 0) {
       throw new Error(`Invalid or empty release binary: ${srcBinary}`);
     }
+
+    const binHash = crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(srcBinary))
+      .digest("hex");
+    sha256Lines.push(`${binHash}  ${target.artifact}`);
 
     const pkgName = formatPkgName(cleanScope, target.suffix);
     const pkgDir = path.join(packagesRoot, target.suffix);
@@ -308,6 +316,33 @@ export function prepareNpmPackages({
     fs.copyFileSync(readmeSrc, path.join(mainDir, "README.md"));
   }
 
+  // Bundle SHA256SUMS + zero-npm CDN install scripts inside @openic/oic so
+  // cdn.jsdelivr.net/npm/@openic/oic@<ver>/{SHA256SUMS,scripts/install.sh,scripts/install.ps1}
+  // are always available without touching GitHub.
+  fs.writeFileSync(
+    path.join(mainDir, "SHA256SUMS"),
+    `${sha256Lines.join("\n")}\n`,
+    "utf8"
+  );
+
+  const mainScriptsDir = path.join(mainDir, "scripts");
+  fs.mkdirSync(mainScriptsDir, { recursive: true });
+  for (const scriptName of ["install.sh", "install.ps1"]) {
+    const srcScript = path.join(repoRoot, "scripts", scriptName);
+    if (fs.existsSync(srcScript)) {
+      const content = fs.readFileSync(srcScript, "utf8");
+      const destScript = path.join(mainScriptsDir, scriptName);
+      fs.writeFileSync(
+        destScript,
+        scriptName.endsWith(".sh") ? content.replace(/\r\n/g, "\n") : content,
+        "utf8"
+      );
+      if (scriptName.endsWith(".sh")) {
+        fs.chmodSync(destScript, 0o755);
+      }
+    }
+  }
+
   const mainPkgJson = {
     name: mainPkgName,
     ...commonMeta,
@@ -328,7 +363,7 @@ export function prepareNpmPackages({
     bin: {
       oic: "bin/oic.js",
     },
-    files: ["bin", "README.md"],
+    files: ["bin", "scripts", "SHA256SUMS", "README.md"],
     engines: {
       node: ">=18",
     },

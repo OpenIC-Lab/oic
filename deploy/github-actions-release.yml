@@ -231,23 +231,25 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |
-            ### Quick Install (Latest Release)
+            ### Quick Install & Update (Latest Release)
 
             **npm (macOS / Linux / Windows, recommended)**
             ```bash
-            npm i -g @openic/oic
+            npm i -g @openic/oic@latest
             # China mirror (npmmirror):
-            npm i -g @openic/oic --registry=https://registry.npmmirror.com
+            npm i -g @openic/oic@latest --registry=https://registry.npmmirror.com
             ```
 
-            **Linux (`glibc >= 2.17` / `musl` static, `x86_64` & `arm64`) / macOS (`x86_64` & `Apple Silicon arm64`)**
+            **Without npm — Auto npm CDN (`npmmirror` → `jsDelivr` → GitHub) on Linux / macOS**
             ```bash
-            curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
+            curl -fsSL https://openic.tech/oic/install.sh | sh
+            # Or via jsDelivr npm CDN:
+            # curl -fsSL https://cdn.jsdelivr.net/npm/@openic/oic@latest/scripts/install.sh | sh
             ```
 
-            **Windows PowerShell (`x86_64` & `ARM64`, static MSVC CRT)**
+            **Without npm — Windows PowerShell (`x86_64` & `ARM64`)**
             ```powershell
-            irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
+            irm https://openic.tech/oic/install.ps1 | iex
             ```
           files: |
             artifacts/oic-linux-x86_64-gnu

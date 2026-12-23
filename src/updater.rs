@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use ring::digest;
@@ -27,11 +28,13 @@ use crate::models::OicError;
 pub const DEFAULT_GITHUB_REPO: &str = "OpenIC-Lab/oic";
 pub const DEFAULT_NPM_PACKAGE: &str = "@openic/oic";
 pub const NPM_MIRROR_REGISTRY: &str = "https://registry.npmmirror.com";
+pub const NPM_CDN_BASE: &str = "https://cdn.jsdelivr.net/npm";
 const AUTO_UPDATED_ENV: &str = "OIC_AUTO_UPDATED";
 const NO_AUTO_UPDATE_ENV: &str = "OIC_NO_AUTO_UPDATE";
 const FORCE_AUTO_UPDATE_ENV: &str = "OIC_FORCE_AUTO_UPDATE";
 const INSTALL_METHOD_ENV: &str = "OIC_INSTALL_METHOD";
 const NPM_PACKAGE_ENV: &str = "OIC_NPM_PACKAGE";
+const UPDATE_SOURCE_ENV: &str = "OIC_UPDATE_SOURCE";
 const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety ceiling
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +212,83 @@ pub fn current_platform_asset_name() -> Option<&'static str> {
     }
 }
 
+/// Compile-time exact mapping to the 8 official `@openic/oic-*` npm binary packages.
+/// Returns `(npm_package_name, relative_binary_path_inside_package)`.
+pub fn current_platform_npm_package() -> Option<(&'static str, &'static str)> {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some(("@openic/oic-darwin-x64", "bin/oic"))
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some(("@openic/oic-darwin-arm64", "bin/oic"))
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
+    {
+        Some(("@openic/oic-linux-x64-musl", "bin/oic"))
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
+    {
+        Some(("@openic/oic-linux-x64-gnu", "bin/oic"))
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
+    {
+        Some(("@openic/oic-linux-arm64-musl", "bin/oic"))
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(target_env = "musl")))]
+    {
+        Some(("@openic/oic-linux-arm64-gnu", "bin/oic"))
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some(("@openic/oic-win32-x64", "bin/oic.exe"))
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        Some(("@openic/oic-win32-arm64", "bin/oic.exe"))
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+    )))]
+    {
+        None
+    }
+}
+
+pub fn parse_sri_sha512(integrity: &str) -> Option<Vec<u8>> {
+    for token in integrity.split_whitespace() {
+        if let Some(b64) = token.strip_prefix("sha512-") {
+            if let Ok(decoded) = BASE64_STANDARD.decode(b64.trim()) {
+                if decoded.len() == 64 {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn npm_registry_base() -> String {
+    env::var("OIC_NPM_REGISTRY")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| NPM_MIRROR_REGISTRY.to_string())
+}
+
+fn npm_cdn_base() -> String {
+    env::var("OIC_NPM_CDN_BASE")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| NPM_CDN_BASE.to_string())
+}
+
 fn env_flag_truthy(name: &str) -> bool {
     env::var(name)
         .ok()
@@ -374,8 +454,37 @@ fn fetch_version_from_github_redirect(repo: &str) -> Option<RemoteVersionInfo> {
     })
 }
 
-/// Queries the OpenIC server first (1 fast RTT, stateless) and optionally probes GitHub Releases
-/// when `also_probe_github` is true or the server did not report a version.
+fn fetch_version_from_npm_registry(repo: &str) -> Option<RemoteVersionInfo> {
+    let registry = npm_registry_base();
+    let url = format!("{registry}/{DEFAULT_NPM_PACKAGE}/latest");
+    let client = Client::builder()
+        .connect_timeout(Duration::from_millis(2500))
+        .timeout(Duration::from_millis(3500))
+        .user_agent(concat!("oic-cli/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+    #[derive(Deserialize)]
+    struct NpmLatestMeta {
+        #[serde(default)]
+        version: String,
+    }
+    let resp = client.get(&url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed = resp.json::<NpmLatestMeta>().ok()?;
+    let ver = parsed.version.trim().trim_start_matches('v').to_string();
+    parse_semver_triple(&ver)?;
+    Some(RemoteVersionInfo {
+        latest: ver,
+        min: String::new(),
+        repo: repo.to_string(),
+        source: url,
+    })
+}
+
+/// Queries the OpenIC server first (1 fast RTT, stateless) and optionally probes npmmirror CDN
+/// and GitHub Releases when `also_probe_github` is true or the server did not report a version.
 pub fn fetch_remote_version_info(host: &str, also_probe_github: bool) -> Option<RemoteVersionInfo> {
     let repo_override = env::var("OIC_GITHUB_REPO")
         .ok()
@@ -383,13 +492,24 @@ pub fn fetch_remote_version_info(host: &str, also_probe_github: bool) -> Option<
         .filter(|s| !s.is_empty());
 
     let mut best = fetch_version_from_server(host);
-    let need_github = also_probe_github || best.is_none();
-    if need_github {
+    let need_external = also_probe_github || best.is_none();
+    if need_external {
         let probe_repo = repo_override
-            .as_deref()
-            .or_else(|| best.as_ref().map(|b| b.repo.as_str()))
-            .unwrap_or(DEFAULT_GITHUB_REPO);
-        if let Some(gh) = fetch_version_from_github_redirect(probe_repo) {
+            .clone()
+            .or_else(|| best.as_ref().map(|b| b.repo.clone()))
+            .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string());
+        if let Some(npm_info) = fetch_version_from_npm_registry(&probe_repo) {
+            match best {
+                Some(ref mut cur) => {
+                    if is_newer_version(&npm_info.latest, &cur.latest) {
+                        cur.latest = npm_info.latest;
+                        cur.source = npm_info.source;
+                    }
+                }
+                None => best = Some(npm_info),
+            }
+        }
+        if let Some(gh) = fetch_version_from_github_redirect(&probe_repo) {
             match best {
                 Some(ref mut cur) => {
                     if is_newer_version(&gh.latest, &cur.latest) {
@@ -406,6 +526,22 @@ pub fn fetch_remote_version_info(host: &str, also_probe_github: bool) -> Option<
         info.repo = rep;
     }
     best
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 struct TempFileGuard {
@@ -522,75 +658,82 @@ fn smoke_test_binary(candidate: &Path) -> Result<(), OicError> {
     Ok(())
 }
 
-/// Downloads `v<target_version>`, verifies its SHA-256 against `SHA256SUMS`, smoke-tests `--version`,
-/// and atomically swaps it into place. Completely stateless (cleans up all temp files on any error).
-pub fn download_and_install_version(
-    repo: &str,
-    target_version: &str,
+fn finalize_verified_binary(tmp_path: &Path, target_path: &Path) -> Result<PathBuf, OicError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o755)).map_err(|e| {
+            OicError::General(format!("failed setting executable permission: {e}"))
+        })?;
+    }
+
+    smoke_test_binary(tmp_path)?;
+
+    // Atomic replacement
+    #[cfg(windows)]
+    {
+        if target_path.exists() {
+            let backup = target_path.with_extension("exe.old");
+            let _ = fs::remove_file(&backup);
+            fs::rename(target_path, &backup).map_err(|e| {
+                OicError::General(format!("failed moving running Windows binary aside: {e}"))
+            })?;
+        }
+        fs::rename(tmp_path, target_path).map_err(|e| {
+            OicError::General(format!("failed finalizing updated Windows binary: {e}"))
+        })?;
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp_path, target_path).map_err(|e| {
+            OicError::General(format!(
+                "failed atomically replacing {}: {e}",
+                target_path.display()
+            ))
+        })?;
+    }
+
+    Ok(target_path.to_path_buf())
+}
+
+fn make_temp_nonce() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn download_raw_binary_with_sha256(
+    client: &Client,
+    asset: &str,
+    bin_url: &str,
+    expected_sha: &str,
+    target_path: &Path,
 ) -> Result<PathBuf, OicError> {
-    let asset = current_platform_asset_name().ok_or_else(|| {
-        OicError::General("automatic binary update is unsupported on this OS/architecture".to_string())
-    })?;
-    let clean_ver = target_version.trim().trim_start_matches('v');
-    if parse_semver_triple(clean_ver).is_none() {
-        return Err(OicError::General(format!(
-            "invalid target version '{target_version}'"
-        )));
-    }
-
-    let base_url = release_download_base_url(repo, clean_ver);
-    let sums_url = format!("{base_url}/SHA256SUMS");
-    let asset_url = format!("{base_url}/{asset}");
-
-    let client = Client::builder()
-        .timeout(Duration::from_secs(45))
-        .user_agent(concat!("oic-cli/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| OicError::General(format!("failed creating update HTTP client: {e}")))?;
-
-    let sums_resp = client
-        .get(&sums_url)
-        .send()
-        .map_err(|e| OicError::Network(format!("failed fetching SHA256SUMS ({sums_url}): {e}")))?;
-    if !sums_resp.status().is_success() {
-        return Err(OicError::Network(format!(
-            "failed fetching SHA256SUMS ({sums_url}): HTTP {}",
-            sums_resp.status()
-        )));
-    }
-    let sums_body = sums_resp
-        .text()
-        .map_err(|e| OicError::Network(format!("failed reading SHA256SUMS: {e}")))?;
-    let expected_sha = parse_sha256sums(&sums_body, asset).ok_or_else(|| {
-        OicError::General(format!(
-            "SHA256SUMS for v{clean_ver} does not contain an entry for '{asset}'"
-        ))
-    })?;
-
-    let target_path = select_writable_target_path(clean_ver)?;
     let parent_dir = target_path
         .parent()
         .ok_or_else(|| OicError::General("invalid target binary path".to_string()))?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent_dir.join(format!(".oic.update.{}.{}.tmp", process::id(), nonce));
+    let tmp_path = parent_dir.join(format!(
+        ".oic.update.{}.{}.tmp",
+        process::id(),
+        make_temp_nonce()
+    ));
     let mut guard = TempFileGuard::new(tmp_path.clone());
 
     let mut bin_resp = client
-        .get(&asset_url)
+        .get(bin_url)
         .send()
-        .map_err(|e| OicError::Network(format!("failed downloading {asset_url}: {e}")))?;
+        .map_err(|e| OicError::Network(format!("failed downloading {bin_url}: {e}")))?;
     if !bin_resp.status().is_success() {
         return Err(OicError::Network(format!(
-            "failed downloading {asset_url}: HTTP {}",
+            "failed downloading {bin_url}: HTTP {}",
             bin_resp.status()
         )));
     }
 
-    let mut out_file = File::create(&tmp_path)
-        .map_err(|e| OicError::General(format!("cannot create temp file {}: {e}", tmp_path.display())))?;
+    let mut out_file = File::create(&tmp_path).map_err(|e| {
+        OicError::General(format!("cannot create temp file {}: {e}", tmp_path.display()))
+    })?;
     let mut hasher = digest::Context::new(&digest::SHA256);
     let mut buf = [0u8; 32 * 1024];
     let mut total_bytes: u64 = 0;
@@ -630,42 +773,289 @@ pub fn download_and_install_version(
         )));
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)).map_err(|e| {
-            OicError::General(format!("failed setting executable permission: {e}"))
-        })?;
-    }
-
-    smoke_test_binary(&tmp_path)?;
-
-    // Atomic replacement
-    #[cfg(windows)]
-    {
-        if target_path.exists() {
-            let backup = target_path.with_extension("exe.old");
-            let _ = fs::remove_file(&backup);
-            fs::rename(&target_path, &backup).map_err(|e| {
-                OicError::General(format!("failed moving running Windows binary aside: {e}"))
-            })?;
-        }
-        fs::rename(&tmp_path, &target_path).map_err(|e| {
-            OicError::General(format!("failed finalizing updated Windows binary: {e}"))
-        })?;
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(&tmp_path, &target_path).map_err(|e| {
-            OicError::General(format!(
-                "failed atomically replacing {}: {e}",
-                target_path.display()
-            ))
-        })?;
-    }
-
+    let installed = finalize_verified_binary(&tmp_path, target_path)?;
     guard.disarm();
-    Ok(target_path)
+    Ok(installed)
+}
+
+fn fetch_sha256_for_asset(client: &Client, sums_url: &str, asset: &str, clean_ver: &str) -> Result<String, OicError> {
+    let sums_resp = client
+        .get(sums_url)
+        .send()
+        .map_err(|e| OicError::Network(format!("failed fetching SHA256SUMS ({sums_url}): {e}")))?;
+    if !sums_resp.status().is_success() {
+        return Err(OicError::Network(format!(
+            "failed fetching SHA256SUMS ({sums_url}): HTTP {}",
+            sums_resp.status()
+        )));
+    }
+    let sums_body = sums_resp
+        .text()
+        .map_err(|e| OicError::Network(format!("failed reading SHA256SUMS: {e}")))?;
+    parse_sha256sums(&sums_body, asset).ok_or_else(|| {
+        OicError::General(format!(
+            "SHA256SUMS for v{clean_ver} does not contain an entry for '{asset}'"
+        ))
+    })
+}
+
+fn download_via_base_url(
+    base_url: &str,
+    asset: &str,
+    clean_ver: &str,
+    target_path: &Path,
+) -> Result<PathBuf, OicError> {
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(45))
+        .user_agent(concat!("oic-cli/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| OicError::General(format!("failed creating update HTTP client: {e}")))?;
+    let sums_url = format!("{base_url}/SHA256SUMS");
+    let asset_url = format!("{base_url}/{asset}");
+    let expected_sha = fetch_sha256_for_asset(&client, &sums_url, asset, clean_ver)?;
+    download_raw_binary_with_sha256(&client, asset, &asset_url, &expected_sha, target_path)
+}
+
+fn download_via_npmmirror(clean_ver: &str, target_path: &Path) -> Result<PathBuf, OicError> {
+    let (npm_pkg, rel_bin) = current_platform_npm_package().ok_or_else(|| {
+        OicError::General("npm CDN update is unsupported on this OS/architecture".to_string())
+    })?;
+    let registry = npm_registry_base();
+    let meta_url = format!("{registry}/{npm_pkg}/{clean_ver}");
+
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(45))
+        .user_agent(concat!("oic-cli/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| OicError::General(format!("failed creating npmmirror HTTP client: {e}")))?;
+
+    #[derive(Deserialize)]
+    struct NpmDist {
+        #[serde(default)]
+        tarball: String,
+        #[serde(default)]
+        integrity: String,
+    }
+    #[derive(Deserialize)]
+    struct NpmPkgMeta {
+        #[serde(default)]
+        dist: Option<NpmDist>,
+    }
+
+    let meta_resp = client
+        .get(&meta_url)
+        .send()
+        .map_err(|e| OicError::Network(format!("npmmirror metadata error ({meta_url}): {e}")))?;
+    if !meta_resp.status().is_success() {
+        return Err(OicError::Network(format!(
+            "npmmirror metadata unavailable ({meta_url}): HTTP {}",
+            meta_resp.status()
+        )));
+    }
+    let meta = meta_resp
+        .json::<NpmPkgMeta>()
+        .map_err(|e| OicError::Network(format!("invalid npmmirror metadata JSON: {e}")))?;
+    let dist = meta
+        .dist
+        .ok_or_else(|| OicError::General("npmmirror metadata missing dist block".to_string()))?;
+    let expected_sha512 = parse_sri_sha512(&dist.integrity).ok_or_else(|| {
+        OicError::General("npmmirror metadata missing valid sha512 dist.integrity".to_string())
+    })?;
+    let pkg_short = npm_pkg.rsplit('/').next().unwrap_or(npm_pkg);
+    let tarball_url = if !dist.tarball.trim().is_empty() {
+        dist.tarball.trim().to_string()
+    } else {
+        format!("{registry}/{npm_pkg}/-/{pkg_short}-{clean_ver}.tgz")
+    };
+
+    let parent_dir = target_path
+        .parent()
+        .ok_or_else(|| OicError::General("invalid target binary path".to_string()))?;
+    let nonce = make_temp_nonce();
+    let work_dir = parent_dir.join(format!(".oic.npm.{}.{}", process::id(), nonce));
+    fs::create_dir_all(&work_dir).map_err(|e| {
+        OicError::General(format!("cannot create temp work dir {}: {e}", work_dir.display()))
+    })?;
+    let _work_guard = TempDirGuard::new(work_dir.clone());
+
+    let tgz_path = work_dir.join("pkg.tgz");
+    let extract_dir = work_dir.join("extract");
+    fs::create_dir_all(&extract_dir)
+        .map_err(|e| OicError::General(format!("cannot create extract dir: {e}")))?;
+
+    let mut tgz_resp = client
+        .get(&tarball_url)
+        .send()
+        .map_err(|e| OicError::Network(format!("failed downloading {tarball_url}: {e}")))?;
+    if !tgz_resp.status().is_success() {
+        return Err(OicError::Network(format!(
+            "failed downloading {tarball_url}: HTTP {}",
+            tgz_resp.status()
+        )));
+    }
+
+    let mut tgz_file = File::create(&tgz_path)
+        .map_err(|e| OicError::General(format!("cannot create temp tarball: {e}")))?;
+    let mut hasher = digest::Context::new(&digest::SHA512);
+    let mut buf = [0u8; 32 * 1024];
+    let mut total_bytes: u64 = 0;
+    loop {
+        let n = tgz_resp
+            .read(&mut buf)
+            .map_err(|e| OicError::Network(format!("npmmirror read error: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > MAX_BINARY_BYTES {
+            return Err(OicError::General(
+                "downloaded tarball exceeds 64 MiB safety limit".to_string(),
+            ));
+        }
+        hasher.update(&buf[..n]);
+        tgz_file
+            .write_all(&buf[..n])
+            .map_err(|e| OicError::General(format!("temp tarball write error: {e}")))?;
+    }
+    tgz_file
+        .flush()
+        .map_err(|e| OicError::General(format!("temp tarball flush error: {e}")))?;
+    drop(tgz_file);
+
+    let actual_sha512 = hasher.finish();
+    if actual_sha512.as_ref() != expected_sha512.as_slice() {
+        return Err(OicError::General(format!(
+            "SHA-512 integrity verification failed for {npm_pkg}@{clean_ver} tarball"
+        )));
+    }
+
+    let tar_entry = format!("package/{rel_bin}");
+    let tar_out = Command::new("tar")
+        .args(["-xzf"])
+        .arg(&tgz_path)
+        .arg("-C")
+        .arg(&extract_dir)
+        .arg(&tar_entry)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| OicError::General(format!("tar extraction unavailable: {e}")))?;
+    if !tar_out.status.success() {
+        return Err(OicError::General(format!(
+            "tar failed extracting {tar_entry} (exit={})",
+            tar_out.status
+        )));
+    }
+
+    let extracted_bin = extract_dir.join("package").join(rel_bin);
+    if !extracted_bin.is_file() {
+        return Err(OicError::General(format!(
+            "extracted tarball missing expected binary {tar_entry}"
+        )));
+    }
+
+    let tmp_path = parent_dir.join(format!(".oic.update.{}.{}.tmp", process::id(), nonce));
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+    fs::rename(&extracted_bin, &tmp_path).or_else(|_| {
+        fs::copy(&extracted_bin, &tmp_path).map(|_| ())
+    }).map_err(|e| OicError::General(format!("failed staging extracted binary: {e}")))?;
+
+    let installed = finalize_verified_binary(&tmp_path, target_path)?;
+    guard.disarm();
+    Ok(installed)
+}
+
+fn download_via_jsdelivr(
+    repo: &str,
+    clean_ver: &str,
+    asset: &str,
+    target_path: &Path,
+) -> Result<PathBuf, OicError> {
+    let (npm_pkg, rel_bin) = current_platform_npm_package().ok_or_else(|| {
+        OicError::General("jsDelivr npm CDN update is unsupported on this OS/architecture".to_string())
+    })?;
+    let cdn = npm_cdn_base();
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(45))
+        .user_agent(concat!("oic-cli/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| OicError::General(format!("failed creating CDN HTTP client: {e}")))?;
+
+    let cdn_sums_url = format!("{cdn}/{DEFAULT_NPM_PACKAGE}@{clean_ver}/SHA256SUMS");
+    let expected_sha = fetch_sha256_for_asset(&client, &cdn_sums_url, asset, clean_ver).or_else(
+        |_| {
+            let gh_base = release_download_base_url(repo, clean_ver);
+            let gh_sums = format!("{gh_base}/SHA256SUMS");
+            fetch_sha256_for_asset(&client, &gh_sums, asset, clean_ver)
+        },
+    )?;
+
+    let bin_url = format!("{cdn}/{npm_pkg}@{clean_ver}/{rel_bin}");
+    download_raw_binary_with_sha256(&client, asset, &bin_url, &expected_sha, target_path)
+}
+
+/// Downloads `v<target_version>`, verifies cryptographic integrity (`SHA-512` SRI for npmmirror
+/// CDN tarball or `SHA-256` against `SHA256SUMS` for jsDelivr/GitHub), smoke-tests `--version`,
+/// and atomically swaps it into place. Completely stateless (cleans up all temp files on error).
+pub fn download_and_install_version(
+    repo: &str,
+    target_version: &str,
+) -> Result<PathBuf, OicError> {
+    let asset = current_platform_asset_name().ok_or_else(|| {
+        OicError::General("automatic binary update is unsupported on this OS/architecture".to_string())
+    })?;
+    let clean_ver = target_version.trim().trim_start_matches('v');
+    if parse_semver_triple(clean_ver).is_none() {
+        return Err(OicError::General(format!(
+            "invalid target version '{target_version}'"
+        )));
+    }
+
+    let target_path = select_writable_target_path(clean_ver)?;
+
+    // Explicit custom mirror override takes full precedence.
+    if let Ok(custom) = env::var("OIC_UPDATE_BASE_URL") {
+        let trimmed = custom.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return download_via_base_url(trimmed, asset, clean_ver, &target_path);
+        }
+    }
+
+    let source_pref = env::var(UPDATE_SOURCE_ENV)
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string());
+
+    let gh_base = release_download_base_url(repo, clean_ver);
+    match source_pref.as_str() {
+        "npmmirror" => download_via_npmmirror(clean_ver, &target_path),
+        "jsdelivr" => download_via_jsdelivr(repo, clean_ver, asset, &target_path),
+        "github" => download_via_base_url(&gh_base, asset, clean_ver, &target_path),
+        _ => {
+            let mut errors: Vec<String> = Vec::new();
+            match download_via_npmmirror(clean_ver, &target_path) {
+                Ok(p) => return Ok(p),
+                Err(e) => errors.push(format!("npmmirror: {e}")),
+            }
+            match download_via_jsdelivr(repo, clean_ver, asset, &target_path) {
+                Ok(p) => return Ok(p),
+                Err(e) => errors.push(format!("jsDelivr: {e}")),
+            }
+            match download_via_base_url(&gh_base, asset, clean_ver, &target_path) {
+                Ok(p) => Ok(p),
+                Err(e) => {
+                    errors.push(format!("GitHub: {e}"));
+                    Err(OicError::Network(format!(
+                        "all download channels failed for v{clean_ver} ({})",
+                        errors.join("; ")
+                    )))
+                }
+            }
+        }
+    }
 }
 
 /// Transparently replaces the running process with `new_binary`, preserving exact CLI arguments,
@@ -935,6 +1325,19 @@ mod tests {
     fn resolves_current_platform_release_asset_name() {
         let asset = current_platform_asset_name().expect("host platform should map to a release asset");
         assert!(asset.starts_with("oic-"));
+        let (npm_pkg, rel_bin) =
+            current_platform_npm_package().expect("host platform should map to an npm binary package");
+        assert!(npm_pkg.starts_with("@openic/oic-"));
+        assert!(rel_bin == "bin/oic" || rel_bin == "bin/oic.exe");
+    }
+
+    #[test]
+    fn parses_npm_sri_sha512_integrity_hashes() {
+        let valid = "sha512-JNyCenBJhNljhcK6VGnMPnrWpMBf9Y3tYQ70DW0m4iwkSrdFCnTFh+wAvE3zbCJCVWz+Ngawsj13CIggV6zToA==";
+        let decoded = parse_sri_sha512(valid).expect("valid sha512 SRI should decode");
+        assert_eq!(decoded.len(), 64);
+        assert!(parse_sri_sha512("sha256-aaaa").is_none());
+        assert!(parse_sri_sha512("sha512-not-valid-base64!!!").is_none());
     }
 
     #[test]
