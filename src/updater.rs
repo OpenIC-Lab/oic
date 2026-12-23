@@ -25,10 +25,92 @@ use serde::{Deserialize, Serialize};
 use crate::models::OicError;
 
 pub const DEFAULT_GITHUB_REPO: &str = "OpenIC-Lab/oic";
+pub const DEFAULT_NPM_PACKAGE: &str = "@openic/oic";
+pub const NPM_MIRROR_REGISTRY: &str = "https://registry.npmmirror.com";
 const AUTO_UPDATED_ENV: &str = "OIC_AUTO_UPDATED";
 const NO_AUTO_UPDATE_ENV: &str = "OIC_NO_AUTO_UPDATE";
 const FORCE_AUTO_UPDATE_ENV: &str = "OIC_FORCE_AUTO_UPDATE";
+const INSTALL_METHOD_ENV: &str = "OIC_INSTALL_METHOD";
+const NPM_PACKAGE_ENV: &str = "OIC_NPM_PACKAGE";
 const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety ceiling
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NpmPackageManager {
+    Npm,
+    Pnpm,
+    Yarn,
+    Bun,
+    Npx,
+}
+
+impl NpmPackageManager {
+    pub fn upgrade_command(self, pkg: &str, version_spec: &str) -> String {
+        match self {
+            Self::Npm => format!("npm i -g {pkg}@{version_spec}"),
+            Self::Pnpm => format!("pnpm add -g {pkg}@{version_spec}"),
+            Self::Yarn => format!("yarn global add {pkg}@{version_spec}"),
+            Self::Bun => format!("bun add -g {pkg}@{version_spec}"),
+            Self::Npx => format!("npx {pkg}@{version_spec}"),
+        }
+    }
+
+    pub fn mirror_upgrade_command(self, pkg: &str, version_spec: &str) -> String {
+        match self {
+            Self::Npx => format!("npx --registry={NPM_MIRROR_REGISTRY} {pkg}@{version_spec}"),
+            _ => format!(
+                "{} --registry={NPM_MIRROR_REGISTRY}",
+                self.upgrade_command(pkg, version_spec)
+            ),
+        }
+    }
+}
+
+pub fn detect_npm_install_for(
+    exe_path: Option<&Path>,
+    install_method_env: Option<&str>,
+    npm_pkg_env: Option<&str>,
+) -> Option<(NpmPackageManager, String)> {
+    let norm = exe_path
+        .map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+        .unwrap_or_default();
+    let path_is_npm = norm.contains("/node_modules/@openic/oic-")
+        || norm.contains("/node_modules/@openic/oic/");
+    let env_is_npm = install_method_env
+        .map(|v| v.trim().eq_ignore_ascii_case("npm"))
+        .unwrap_or(false);
+
+    if !path_is_npm && !env_is_npm {
+        return None;
+    }
+
+    let pm = if norm.contains("/_npx/") {
+        NpmPackageManager::Npx
+    } else if norm.contains("/.pnpm/") || norm.contains("/pnpm/") {
+        NpmPackageManager::Pnpm
+    } else if norm.contains("/.bun/") {
+        NpmPackageManager::Bun
+    } else if norm.contains("/yarn/") || norm.contains("/.yarn/") {
+        NpmPackageManager::Yarn
+    } else {
+        NpmPackageManager::Npm
+    };
+
+    let pkg = npm_pkg_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_NPM_PACKAGE)
+        .to_string();
+
+    Some((pm, pkg))
+}
+
+pub fn detect_npm_install() -> Option<(NpmPackageManager, String)> {
+    let exe = env::current_exe().ok();
+    let resolved = exe.as_deref().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let method = env::var(INSTALL_METHOD_ENV).ok();
+    let pkg = env::var(NPM_PACKAGE_ENV).ok();
+    detect_npm_install_for(resolved.as_deref(), method.as_deref(), pkg.as_deref())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -651,6 +733,23 @@ pub fn ensure_latest_and_reexec_if_needed(host: &str, quiet: bool) -> Result<(),
         remote.min.as_str()
     };
 
+    if let Some((pm, pkg)) = detect_npm_install() {
+        let cmd = pm.upgrade_command(&pkg, "latest");
+        let mirror_cmd = pm.mirror_upgrade_command(&pkg, "latest");
+        if must_upgrade {
+            return Err(OicError::General(format!(
+                "server requires oic >= v{} (current v{cur}). This oic installation is managed by npm; upgrade with:\n  {cmd}\n  China mirror: {mirror_cmd}",
+                remote.min
+            )));
+        }
+        if !quiet {
+            eprintln!(
+                "[oic] 检测到新版本 v{target_ver}（当前 v{cur}）；当前为 npm 安装，请运行 `{cmd}` 升级（国内镜像：`{mirror_cmd}`）。"
+            );
+        }
+        return Ok(());
+    }
+
     if !quiet {
         eprintln!(
             "[oic] 检测到新版本 v{target_ver}（当前 v{cur}），正在无状态自动更新并校验 SHA-256..."
@@ -670,13 +769,13 @@ pub fn ensure_latest_and_reexec_if_needed(host: &str, quiet: bool) -> Result<(),
         Err(err) => {
             if must_upgrade {
                 Err(OicError::General(format!(
-                    "server requires oic >= v{} (current v{cur}), and auto-update failed: {err}. Run `oic update` or reinstall manually.",
+                    "server requires oic >= v{} (current v{cur}), and auto-update failed: {err}. Run `oic update`, or install via npm: `npm i -g {DEFAULT_NPM_PACKAGE} --registry={NPM_MIRROR_REGISTRY}`.",
                     remote.min
                 )))
             } else {
                 if !quiet {
                     eprintln!(
-                        "[oic] 自动更新至 v{target_ver} 暂不可用（{err}），本次将继续使用 v{cur}；可稍后运行 `oic update`。"
+                        "[oic] 自动更新至 v{target_ver} 暂不可用（{err}），本次将继续使用 v{cur}；可稍后运行 `oic update`，或使用 npm 镜像安装：`npm i -g {DEFAULT_NPM_PACKAGE} --registry={NPM_MIRROR_REGISTRY}`。"
                     );
                 }
                 Ok(())
@@ -728,6 +827,52 @@ pub fn run_explicit_update(
             installed_path: None,
             source,
         });
+    }
+
+    if let Some((pm, pkg)) = detect_npm_install() {
+        let cmd_str = pm.upgrade_command(&pkg, &target_ver);
+        let mirror_cmd = pm.mirror_upgrade_command(&pkg, &target_ver);
+        #[cfg(not(windows))]
+        if pm == NpmPackageManager::Npm {
+            if !quiet {
+                eprintln!("[oic] Updating npm-managed oic via `{cmd_str}`...");
+            }
+            let out = Command::new("npm")
+                .args(["install", "-g", &format!("{pkg}@{target_ver}")])
+                .stdin(Stdio::null())
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    return Ok(UpdateOutcome {
+                        current_version: cur,
+                        latest_version: target_ver,
+                        updated: true,
+                        installed_path: Some(PathBuf::from("oic")),
+                        source: format!("{source} (npm)"),
+                    });
+                }
+                Ok(o) => {
+                    let stderr_tail = String::from_utf8_lossy(&o.stderr)
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("npm exited with non-zero status")
+                        .trim()
+                        .to_string();
+                    return Err(OicError::General(format!(
+                        "npm upgrade failed ({stderr_tail}). Run manually:\n  {cmd_str}\n  China mirror: {mirror_cmd}"
+                    )));
+                }
+                Err(err) => {
+                    return Err(OicError::General(format!(
+                        "failed invoking npm ({err}). Run manually:\n  {cmd_str}\n  China mirror: {mirror_cmd}"
+                    )));
+                }
+            }
+        }
+        return Err(OicError::General(format!(
+            "this oic installation is managed via npm/package manager. Upgrade with:\n  {cmd_str}\n  China mirror: {mirror_cmd}"
+        )));
     }
 
     if !quiet {
@@ -790,5 +935,61 @@ mod tests {
     fn resolves_current_platform_release_asset_name() {
         let asset = current_platform_asset_name().expect("host platform should map to a release asset");
         assert!(asset.starts_with("oic-"));
+    }
+
+    #[test]
+    fn detects_npm_managed_install_from_env_and_path() {
+        assert_eq!(
+            detect_npm_install_for(Some(Path::new("/usr/local/bin/oic")), None, None),
+            None
+        );
+        assert_eq!(
+            detect_npm_install_for(
+                Some(Path::new(
+                    "/usr/local/lib/node_modules/@openic/oic-darwin-arm64/bin/oic"
+                )),
+                None,
+                None
+            ),
+            Some((NpmPackageManager::Npm, "@openic/oic".to_string()))
+        );
+        assert_eq!(
+            detect_npm_install_for(
+                Some(Path::new(
+                    "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@openic\\oic-win32-x64\\bin\\oic.exe"
+                )),
+                Some("npm"),
+                Some("@openic/oic")
+            ),
+            Some((NpmPackageManager::Npm, "@openic/oic".to_string()))
+        );
+        assert_eq!(
+            detect_npm_install_for(
+                Some(Path::new(
+                    "/home/dev/.local/share/pnpm/global/5/.pnpm/@openic+oic-linux-x64-gnu@0.1.16/node_modules/@openic/oic-linux-x64-gnu/bin/oic"
+                )),
+                Some("npm"),
+                None
+            ),
+            Some((NpmPackageManager::Pnpm, "@openic/oic".to_string()))
+        );
+        assert_eq!(
+            detect_npm_install_for(
+                Some(Path::new(
+                    "/home/dev/.npm/_npx/1234/node_modules/@openic/oic-linux-x64-gnu/bin/oic"
+                )),
+                Some("npm"),
+                None
+            ),
+            Some((NpmPackageManager::Npx, "@openic/oic".to_string()))
+        );
+        assert_eq!(
+            NpmPackageManager::Npm.mirror_upgrade_command("@openic/oic", "latest"),
+            "npm i -g @openic/oic@latest --registry=https://registry.npmmirror.com"
+        );
+        assert_eq!(
+            NpmPackageManager::Npx.mirror_upgrade_command("@openic/oic", "latest"),
+            "npx --registry=https://registry.npmmirror.com @openic/oic@latest"
+        );
     }
 }

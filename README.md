@@ -32,19 +32,28 @@
 
 ## 安装
 
-**Linux / macOS**
+**npm（推荐，macOS / Linux / Windows，支持国内镜像加速）**
+
+```bash
+npm i -g @openic/oic
+
+# 中国大陆镜像加速（npmmirror）
+npm i -g @openic/oic --registry=https://registry.npmmirror.com
+```
+
+**Linux / macOS（一键脚本）**
 
 ```bash
 curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
 ```
 
-**Windows PowerShell**
+**Windows PowerShell（一键脚本）**
 
 ```powershell
 irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
 ```
 
-安装脚本自动选择平台与架构。也可在 **[GitHub Releases](https://github.com/OpenIC-Lab/oic/releases/latest)** 下载二进制与 `SHA256SUMS`，或查看下方的[源码构建与平台说明](#源码构建与平台说明)。
+npm 包与安装脚本均会自动按平台、架构及 `glibc`/`musl` 选择对应原生预编译二进制。也可在 **[GitHub Releases](https://github.com/OpenIC-Lab/oic/releases/latest)** 下载二进制与 `SHA256SUMS`，或查看下方的[源码构建与平台说明](#源码构建与平台说明)。
 
 ## 快速开始
 
@@ -246,7 +255,7 @@ Linux 交叉编译可使用 `cargo-zigbuild`；脚本在该工具可用时将 GN
 | macOS | `*-apple-darwin` | x86_64 / aarch64 | `oic-darwin-{arch}` |
 | Windows | 静态 MSVC CRT；`*-pc-windows-msvc` | x86_64 / aarch64 | `oic-windows-{arch}.exe` |
 
-更多构建选项见 [`scripts/`](./scripts) 与 [`Makefile`](./Makefile)。[发版工作流](./.github/workflows/release.yml)在推送 `v*` 标签或手动触发 `workflow_dispatch` 后构建发布产物；[备份工作流模板](./deploy/github-actions-release.yml)保留在仓库中。
+更多构建选项见 [`scripts/`](./scripts) 与 [`Makefile`](./Makefile)。[发版工作流](./.github/workflows/release.yml)在推送 `v*` 标签或手动触发 `workflow_dispatch` 后并行构建 8 个原生产物、发布 GitHub Release，并自动发布 `@openic/oic` 及 8 个平台子包到 npm（需配置仓库 Secret `NPM_TOKEN`）且触发 `npmmirror` 同步；[备份工作流模板](./deploy/github-actions-release.yml)保留在仓库中。
 
 </details>
 
