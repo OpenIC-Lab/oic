@@ -257,6 +257,13 @@ pub enum Commands {
         action: SchematicCommands,
     },
 
+    /// Ramanujan Bench — zero-iteration one-shot IC physics exam (Commit-Before-Verify + Session Audit + Docker/OpenPDK 1-pass grading)
+    #[command(visible_alias = "rmj")]
+    Ramanujan {
+        #[command(subcommand)]
+        action: RamanujanCommands,
+    },
+
     /// Share task progress with Agents in your room and communicate via E2E encrypted channels
     #[command(visible_alias = "channel", alias = "peer")]
     Share {
@@ -634,6 +641,81 @@ pub enum SchematicCommands {
         /// Optional SPICE/Spectre netlist file(s) to cross-check subcircuit coverage
         #[arg(short = 'n', long = "netlist")]
         netlists: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RamanujanCommands {
+    /// List Ramanujan Bench problems across Analog, Digital, and RF tracks
+    Ls {
+        /// Filter by track (`analog`, `digital`, `rf`)
+        #[arg(long)]
+        track: Option<String>,
+    },
+
+    /// Inspect a Ramanujan Bench problem specification, ports, metrics, and official Docker image
+    Inspect {
+        problem_id: String,
+    },
+
+    /// Start a timed one-shot Ramanujan exam (records session baseline, writes read-only TASK.md + PDK card)
+    Start {
+        /// Problem ID (e.g. `RMJ-ANA-001`, `RMJ-DIG-002`, `RMJ-RF-001`)
+        problem_id: String,
+        /// Thinking/time budget tier (`instant` | `standard`)
+        #[arg(long, default_value = "standard")]
+        tier: String,
+        /// Request a server-seeded perturbed OpenPDK / frequency variant (anti-memorization)
+        #[arg(long)]
+        perturbed: bool,
+        /// Local verification engine (`auto` | `docker` | `in-container` | `commercial-openpdk`)
+        #[arg(long, default_value = "auto")]
+        engine: String,
+        /// Optional output workspace directory (defaults to current directory)
+        #[arg(short = 'o', long)]
+        out: Option<PathBuf>,
+        /// Optional harness label override
+        #[arg(long, env = "OIC_HARNESS")]
+        harness: Option<String>,
+        /// Optional model ID override
+        #[arg(long, env = "OIC_MODEL")]
+        model: Option<String>,
+    },
+
+    /// Audit the local Agent session transcript since exam start (verifies 0 simulator calls & single turn)
+    Audit,
+
+    /// Commit-Before-Verify: audit local session, seal DUT SHA-256 on server, run 1-pass Docker/OpenPDK check, and submit verdict
+    Submit {
+        /// Path to the single-shot circuit file (`dut.sp` or `dut.v`)
+        dut: PathBuf,
+        /// Verification engine override (`auto` | `docker` | `in-container` | `commercial-openpdk`)
+        #[arg(long)]
+        engine: Option<String>,
+        /// Optional path to local `ted-team/openpdk` clone (when using `--engine commercial-openpdk`)
+        #[arg(long, env = "OPENPDK_DIR")]
+        openpdk_dir: Option<PathBuf>,
+        /// Optional model name override if local session transcript is unavailable
+        #[arg(long, env = "OIC_MODEL")]
+        model: Option<String>,
+    },
+
+    /// View the live Ramanujan Bench Pass@1 leaderboard
+    #[command(visible_alias = "lb", alias = "rank")]
+    Leaderboard {
+        #[arg(long)]
+        track: Option<String>,
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
+        perturbed: bool,
+        #[arg(long)]
+        verified: bool,
+    },
+
+    /// Independently replay any completed open-PDK exam inside the official OpenIC Docker image
+    Replay {
+        exam_id: String,
     },
 }
 

@@ -9,6 +9,7 @@ mod mcp;
 mod models;
 mod migration;
 mod output;
+mod ramanujan;
 mod redact;
 mod schematic;
 mod telemetry;
@@ -26,8 +27,8 @@ use clap::{CommandFactory, Parser};
 
 use crate::cli::{
     AgentCommands, Cli, Commands, ContextCommands, DesignCommands, LegalCommands, OutputFormat,
-    PaperCommands, PingArgs, PlanCommands, ReportCommands, RunCommands, SchematicCommands,
-    ShareCommands, TeamCommands,
+    PaperCommands, PingArgs, PlanCommands, RamanujanCommands, ReportCommands, RunCommands,
+    SchematicCommands, ShareCommands, TeamCommands,
 };
 use crate::client::ApiClient;
 use crate::config::{
@@ -2228,6 +2229,359 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         "Schematic JSON check failed with {} error(s)",
                         rep.errors.len()
                     )));
+                }
+            }
+        },
+
+        Commands::Ramanujan { action } => match action {
+            RamanujanCommands::Ls { track } => {
+                let cat = api.get_ramanujan_catalog()?;
+                let filtered: Vec<_> = cat
+                    .problems
+                    .into_iter()
+                    .filter(|p| {
+                        track
+                            .as_deref()
+                            .map(|t| p.track.eq_ignore_ascii_case(t))
+                            .unwrap_or(true)
+                    })
+                    .collect();
+                if cli.format == OutputFormat::Json {
+                    print_json(&filtered)?;
+                } else if cli.quiet {
+                    for p in filtered {
+                        println!("{}", p.id);
+                    }
+                } else {
+                    let rows: Vec<Vec<String>> = filtered
+                        .into_iter()
+                        .map(|p| {
+                            vec![
+                                p.id,
+                                p.track,
+                                p.level,
+                                p.title,
+                                p.pdk,
+                                p.docker_image,
+                            ]
+                        })
+                        .collect();
+                    print_table(
+                        &["PROBLEM ID", "TRACK", "LVL", "TITLE", "PDK", "DOCKER IMAGE"],
+                        &rows,
+                    );
+                }
+            }
+            RamanujanCommands::Inspect { problem_id } => {
+                let cat = api.get_ramanujan_catalog()?;
+                let prob = cat
+                    .problems
+                    .into_iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(problem_id.trim()))
+                    .ok_or_else(|| OicError::General(format!("unknown Ramanujan problem: {problem_id}")))?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&prob)?;
+                } else {
+                    println!("Problem:  {} — {} ({} · {})", prob.id, prob.title, prob.track, prob.level);
+                    println!("PDK:      {}", prob.pdk);
+                    println!("Docker:   {}", prob.docker_image);
+                    println!("DUT:      {} ({}) · ports: {}", prob.dut_name, prob.dut_format, prob.ports.join(" "));
+                    println!("\nTarget Metrics:");
+                    let rows: Vec<Vec<String>> = prob
+                        .metrics
+                        .iter()
+                        .map(|m| {
+                            let tgt = if m.op == "range" {
+                                format!("[{}, {}] {}", m.target_min.unwrap_or(0.0), m.target_max.unwrap_or(0.0), m.unit)
+                            } else {
+                                format!("{} {} {}", m.op, m.target.unwrap_or(0.0), m.unit)
+                            };
+                            vec![m.id.clone(), m.label.clone(), tgt.trim().to_string()]
+                        })
+                        .collect();
+                    print_table(&["ID", "METRIC", "TARGET"], &rows);
+                }
+            }
+            RamanujanCommands::Start {
+                problem_id,
+                tier,
+                perturbed,
+                engine,
+                out,
+                harness: h_override,
+                model: m_override,
+            } => {
+                let (detected_harness, detected_model) =
+                    auto_detect_runtime_metadata(h_override.as_deref(), m_override.as_deref());
+                let resolved_engine = ramanujan::resolve_effective_engine(&engine);
+                let (exam, prob) = api.start_ramanujan_exam(
+                    &problem_id,
+                    &tier,
+                    perturbed,
+                    &resolved_engine,
+                    &detected_harness,
+                    &detected_model,
+                )?;
+                let work_dir = match out {
+                    Some(p) => p,
+                    None => std::env::current_dir()
+                        .map_err(|e| OicError::General(format!("read cwd: {e}")))?,
+                };
+                fs::create_dir_all(&work_dir)
+                    .map_err(|e| OicError::General(format!("create work dir: {e}")))?;
+                let baselines = ramanujan::snapshot_session_baselines();
+                let params = ramanujan::generate_perturbed_params(&prob, &exam.perturb_seed, exam.perturbed);
+                let task_md = ramanujan::render_task_markdown(
+                    &prob,
+                    &params,
+                    &exam.tier,
+                    &exam.id,
+                    exam.perturbed,
+                    &exam.perturb_seed,
+                );
+                let task_path = work_dir.join("TASK.md");
+                fs::write(&task_path, task_md)
+                    .map_err(|e| OicError::General(format!("write TASK.md: {e}")))?;
+                if prob.dut_format == "spice" {
+                    let _ = fs::write(work_dir.join("model_card.sp"), &params.spice_model_card);
+                }
+                let active = ramanujan::ActiveRamanujanExam {
+                    exam_id: exam.id.clone(),
+                    problem: prob.clone(),
+                    tier: exam.tier.clone(),
+                    perturbed: exam.perturbed,
+                    perturb_seed: exam.perturb_seed.clone(),
+                    server_nonce: exam.server_nonce.clone(),
+                    engine: exam.engine.clone(),
+                    harness: detected_harness,
+                    model_name: detected_model,
+                    started_at: exam.started_at,
+                    deadline_at: exam.deadline_at,
+                    work_dir: work_dir.to_string_lossy().to_string(),
+                    session_baselines: baselines,
+                };
+                ramanujan::save_active_exam(&work_dir, &active)?;
+                let dut_name = if prob.dut_format == "spice" { "dut.sp" } else { "dut.v" };
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "exam": exam,
+                        "problem": prob,
+                        "taskPath": task_path,
+                        "variant": params,
+                    }))?;
+                } else {
+                    eprintln!("Started Ramanujan Exam {} ({} · {} · tier={})", exam.id, prob.id, prob.track, exam.tier);
+                    eprintln!("Task spec: {} (ZERO simulator/script calls allowed!)", task_path.display());
+                    eprintln!("Write your single-shot circuit to {dut_name}, then run: oic ramanujan submit {dut_name}");
+                    println!("{}", exam.id);
+                }
+            }
+            RamanujanCommands::Audit => {
+                let cwd = std::env::current_dir()
+                    .map_err(|e| OicError::General(format!("read cwd: {e}")))?;
+                let (_, active) = ramanujan::load_active_exam(&cwd)?;
+                let audit = ramanujan::audit_local_sessions_since(
+                    &active.session_baselines,
+                    active.started_at,
+                    &active.harness,
+                    &active.model_name,
+                );
+                if cli.format == OutputFormat::Json {
+                    print_json(&audit)?;
+                } else {
+                    println!("Exam ID:      {}", active.exam_id);
+                    println!("Audit Source: {}", audit.audit_source);
+                    println!("Model:        {}", audit.detected_model);
+                    println!("Turns:        {}", audit.turn_count);
+                    println!("Sim Calls:    {}", audit.sim_calls_detected);
+                    println!("Thinking Tok: {}", audit.thinking_tokens);
+                    println!("Elapsed:      {} ms", audit.elapsed_ms);
+                    println!("Tools Used:   {}", if audit.tool_calls.is_empty() { "-".into() } else { audit.tool_calls.join(", ") });
+                }
+            }
+            RamanujanCommands::Submit {
+                dut,
+                engine: eng_override,
+                openpdk_dir,
+                model: m_override,
+            } => {
+                let cwd = std::env::current_dir()
+                    .map_err(|e| OicError::General(format!("read cwd: {e}")))?;
+                let (active_path, active) = ramanujan::load_active_exam(&cwd)?;
+                let raw_dut = fs::read_to_string(&dut)
+                    .map_err(|e| OicError::General(format!("read {}: {e}", dut.display())))?;
+                let sanitized = ramanujan::sanitize_dut(
+                    &raw_dut,
+                    &active.problem.dut_format,
+                    &active.problem.dut_name,
+                    &active.problem.ports,
+                )?;
+
+                let fallback_model = m_override
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&active.model_name);
+                let audit = ramanujan::audit_local_sessions_since(
+                    &active.session_baselines,
+                    active.started_at,
+                    &active.harness,
+                    fallback_model,
+                );
+
+                // Commit-Before-Verify: seal SHA-256 + session audit on OpenIC BEFORE running EDA!
+                let sealed = api.seal_ramanujan_exam(
+                    &active.exam_id,
+                    &sanitized.sha256,
+                    &audit.harness,
+                    &audit.detected_model,
+                    &audit,
+                )?;
+                if sealed.status == "disqualified" {
+                    let _ = fs::remove_file(&active_path);
+                    if cli.format == OutputFormat::Json {
+                        print_json(&serde_json::json!({ "exam": sealed }))?;
+                    } else {
+                        eprintln!("DISQUALIFIED ({}): {}", sealed.id, sealed.disqualify_reason);
+                    }
+                    return Err(OicError::General(format!(
+                        "Ramanujan exam {} disqualified: {}",
+                        sealed.id, sealed.disqualify_reason
+                    )));
+                }
+
+                // Re-verify on-disk DUT hash did not change after seal
+                let recheck_raw = fs::read_to_string(&dut)
+                    .map_err(|e| OicError::General(format!("re-read {}: {e}", dut.display())))?;
+                let recheck = ramanujan::sanitize_dut(
+                    &recheck_raw,
+                    &active.problem.dut_format,
+                    &active.problem.dut_name,
+                    &active.problem.ports,
+                )?;
+                if recheck.sha256 != sanitized.sha256 {
+                    return Err(OicError::General("DUT file changed after sealing".into()));
+                }
+
+                let eff_engine = ramanujan::resolve_effective_engine(
+                    eng_override.as_deref().unwrap_or(&active.engine),
+                );
+                if !cli.quiet {
+                    eprintln!(
+                        "Sealed {} (sha256={}.. · audit={}) — running single-pass {} verification...",
+                        sealed.id,
+                        &sanitized.sha256[..12],
+                        sealed.audit_verdict,
+                        eff_engine
+                    );
+                }
+
+                let ver = ramanujan::run_local_single_pass_verification(
+                    &active.problem,
+                    &active.perturb_seed,
+                    active.perturbed,
+                    &sanitized,
+                    &eff_engine,
+                    &active.exam_id,
+                    &active.server_nonce,
+                    openpdk_dir.as_deref(),
+                )?;
+
+                let payload = serde_json::json!({
+                    "dutSha256": sanitized.sha256,
+                    "dutSource": sanitized.normalized,
+                    "engine": eff_engine,
+                    "passAt1": ver.pass_at_1,
+                    "score": ver.score,
+                    "missDistancePct": ver.miss_distance_pct,
+                    "compliancePct": ver.compliance_pct,
+                    "metrics": ver.metrics,
+                    "attestation": ver.attestation,
+                });
+                let final_exam = api.submit_ramanujan_result(&active.exam_id, &payload)?;
+                let _ = fs::remove_file(&active_path);
+
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "exam": final_exam,
+                        "verification": ver,
+                    }))?;
+                } else {
+                    println!("Exam ID:         {}", final_exam.id);
+                    println!("Verdict:         {}", final_exam.status.to_uppercase());
+                    println!("Score:           {:.2} / 100 (miss={:.2}% · compliance={:.1}%)", final_exam.score, final_exam.miss_distance_pct, final_exam.compliance_pct);
+                    println!("Model / Harness: {} ({})", final_exam.detected_model, final_exam.harness);
+                    println!("Attestation:     docker_verified={} · session_audit={}", final_exam.docker_verified, final_exam.audit_verdict);
+                    println!("Leaderboard:     {}/ramanujan", host.trim_end_matches('/'));
+                }
+            }
+            RamanujanCommands::Leaderboard {
+                track,
+                tier,
+                perturbed,
+                verified,
+            } => {
+                let lb = api.get_ramanujan_leaderboard(
+                    track.as_deref(),
+                    tier.as_deref(),
+                    perturbed,
+                    verified,
+                )?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&lb)?;
+                } else {
+                    let rows: Vec<Vec<String>> = lb
+                        .entries
+                        .into_iter()
+                        .map(|e| {
+                            vec![
+                                format!("#{}", e.rank),
+                                e.model_name,
+                                e.harness,
+                                e.tier,
+                                format!("{:.1}% ({}/{})", e.pass_at_1_pct, e.passed_count, e.total_started),
+                                format!("{:.1}", e.avg_score),
+                                format!("{:.1}s", e.avg_elapsed_ms as f64 / 1000.0),
+                                e.avg_thinking_tokens.to_string(),
+                                format!("{}/{}", e.docker_verified_count, e.total_started),
+                            ]
+                        })
+                        .collect();
+                    print_table(
+                        &["RANK", "MODEL", "HARNESS", "TIER", "PASS@1", "SCORE", "TIME", "THINKING", "DOCKER"],
+                        &rows,
+                    );
+                }
+            }
+            RamanujanCommands::Replay { exam_id } => {
+                let exam = api.get_ramanujan_exam(&exam_id)?;
+                if exam.dut_source.trim().is_empty() {
+                    return Err(OicError::General("exam does not include public DUT source for replay".into()));
+                }
+                let cat = api.get_ramanujan_catalog()?;
+                let prob = cat
+                    .problems
+                    .into_iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(&exam.problem_id))
+                    .ok_or_else(|| OicError::General(format!("unknown problem {}", exam.problem_id)))?;
+                let sanitized = ramanujan::sanitize_dut(&exam.dut_source, &prob.dut_format, &prob.dut_name, &prob.ports)?;
+                let replay_engine = ramanujan::resolve_effective_engine("auto");
+                let ver = ramanujan::run_local_single_pass_verification(
+                    &prob,
+                    &exam.perturb_seed,
+                    exam.perturbed,
+                    &sanitized,
+                    &replay_engine,
+                    &exam.id,
+                    "replay",
+                    None,
+                )?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({ "recorded": exam, "replay": ver }))?;
+                } else {
+                    println!(
+                        "Replay {} ({}): recorded={} (score={:.1}) vs replay_pass={} (score={:.1})",
+                        exam.id, exam.problem_id, exam.status, exam.score, ver.pass_at_1, ver.score
+                    );
                 }
             }
         },

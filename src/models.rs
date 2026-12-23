@@ -763,6 +763,276 @@ pub struct ChipHubDesignRecord {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamanujanTierSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub label_zh: String,
+    #[serde(default)]
+    pub max_elapsed_sec: i64,
+    #[serde(default)]
+    pub max_thinking_tokens: i64,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub description_zh: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamanujanMetricSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub label_zh: String,
+    pub op: String,
+    #[serde(default)]
+    pub target: Option<f64>,
+    #[serde(default)]
+    pub target_min: Option<f64>,
+    #[serde(default)]
+    pub target_max: Option<f64>,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamanujanProblem {
+    pub id: String,
+    pub track: String,
+    pub level: String,
+    pub title: String,
+    #[serde(default)]
+    pub title_zh: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub summary_zh: String,
+    #[serde(default)]
+    pub pdk: String,
+    #[serde(default)]
+    pub docker_image: String,
+    #[serde(default)]
+    pub simulator: String,
+    #[serde(default)]
+    pub dut_format: String,
+    #[serde(default)]
+    pub dut_name: String,
+    #[serde(default)]
+    pub ports: Vec<String>,
+    #[serde(default)]
+    pub min_mosfets: usize,
+    #[serde(default)]
+    pub min_bjts: usize,
+    #[serde(default)]
+    pub supports_perturbation: bool,
+    #[serde(default)]
+    pub supply_v: f64,
+    #[serde(default)]
+    pub load_cap_pf: f64,
+    #[serde(default)]
+    pub bias_current_ua: f64,
+    #[serde(default)]
+    pub clock_period_ns: f64,
+    #[serde(default)]
+    pub center_freq_ghz: f64,
+    #[serde(default)]
+    pub interface_notes: Vec<String>,
+    #[serde(default)]
+    pub metrics: Vec<RamanujanMetricSpec>,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamanujanCatalog {
+    #[serde(default)]
+    pub schema_version: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub tiers: Vec<RamanujanTierSpec>,
+    #[serde(default)]
+    pub problems: Vec<RamanujanProblem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamanujanSessionAudit {
+    #[serde(default)]
+    pub audit_source: String,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
+    pub detected_model: String,
+    #[serde(default)]
+    pub turn_count: i32,
+    #[serde(default)]
+    pub tool_calls: Vec<String>,
+    #[serde(default)]
+    pub sim_calls_detected: i32,
+    #[serde(default)]
+    pub thinking_tokens: i64,
+    #[serde(default)]
+    pub elapsed_ms: i64,
+    #[serde(default)]
+    pub session_digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamanujanAttestation {
+    #[serde(default)]
+    pub receipt_sha256: String,
+    #[serde(default)]
+    pub raw_log_sha256: String,
+    #[serde(default)]
+    pub environment: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamanujanMetricResult {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub label_zh: String,
+    pub target: String,
+    #[serde(default)]
+    pub measured: Option<f64>,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub miss_pct: f64,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamanujanExamRecord {
+    pub id: String,
+    pub problem_id: String,
+    #[serde(default)]
+    pub track: String,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub perturbed: bool,
+    #[serde(default)]
+    pub perturb_seed: String,
+    #[serde(default)]
+    pub server_nonce: String,
+    #[serde(default)]
+    pub user_login: String,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
+    pub model_name: String,
+    #[serde(default)]
+    pub detected_model: String,
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub dut_sha256: String,
+    #[serde(default)]
+    pub dut_source: String,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default)]
+    pub miss_distance_pct: f64,
+    #[serde(default)]
+    pub compliance_pct: f64,
+    #[serde(default)]
+    pub turn_count: i32,
+    #[serde(default)]
+    pub sim_calls_detected: i32,
+    #[serde(default)]
+    pub thinking_tokens: i64,
+    #[serde(default)]
+    pub elapsed_ms: i64,
+    #[serde(default)]
+    pub docker_verified: bool,
+    #[serde(default)]
+    pub audit_verdict: String,
+    #[serde(default)]
+    pub disqualify_reason: String,
+    #[serde(default)]
+    pub started_at: i64,
+    #[serde(default)]
+    pub deadline_at: i64,
+    #[serde(default)]
+    pub sealed_at: i64,
+    #[serde(default)]
+    pub completed_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamanujanLeaderboardEntry {
+    pub rank: i32,
+    pub model_name: String,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub pass_at_1_pct: f64,
+    #[serde(default)]
+    pub passed_count: i32,
+    #[serde(default)]
+    pub total_started: i32,
+    #[serde(default)]
+    pub disqualified_count: i32,
+    #[serde(default)]
+    pub avg_score: f64,
+    #[serde(default)]
+    pub avg_elapsed_ms: i64,
+    #[serde(default)]
+    pub avg_thinking_tokens: i64,
+    #[serde(default)]
+    pub avg_compliance_pct: f64,
+    #[serde(default)]
+    pub docker_verified_count: i32,
+    #[serde(default)]
+    pub session_audited_count: i32,
+    #[serde(default)]
+    pub latest_exam_id: String,
+    #[serde(default)]
+    pub latest_user_login: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamanujanLeaderboardResponse {
+    #[serde(default)]
+    pub track: String,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub total_exams: i32,
+    #[serde(default)]
+    pub total_passed: i32,
+    #[serde(default)]
+    pub unique_models: i32,
+    #[serde(default)]
+    pub docker_attested_count: i32,
+    #[serde(default)]
+    pub entries: Vec<RamanujanLeaderboardEntry>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

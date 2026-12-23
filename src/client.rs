@@ -905,6 +905,155 @@ impl ApiClient {
         Ok(())
     }
 
+    // ── Ramanujan Bench (Zero-Iteration One-Shot Exam Protocol) ──
+
+    pub fn get_ramanujan_catalog(&self) -> Result<crate::models::RamanujanCatalog, OicError> {
+        let req = if let Ok(auth) = self.auth_header() {
+            self.http.get(self.url("/api/v1/ramanujan/catalog")).header("Authorization", auth)
+        } else {
+            self.attach_flow_only(self.http.get(self.url("/api/v1/ramanujan/catalog")))?
+        };
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn get_ramanujan_leaderboard(
+        &self,
+        track: Option<&str>,
+        tier: Option<&str>,
+        perturbed: bool,
+        verified: bool,
+    ) -> Result<crate::models::RamanujanLeaderboardResponse, OicError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(t) = track {
+            params.push(("track", t.to_string()));
+        }
+        if let Some(t) = tier {
+            params.push(("tier", t.to_string()));
+        }
+        if perturbed {
+            params.push(("perturbed", "1".to_string()));
+        }
+        if verified {
+            params.push(("verified", "1".to_string()));
+        }
+        let req = if let Ok(auth) = self.auth_header() {
+            self.http
+                .get(self.url("/api/v1/ramanujan/leaderboard"))
+                .header("Authorization", auth)
+                .query(&params)
+        } else {
+            self.attach_flow_only(
+                self.http
+                    .get(self.url("/api/v1/ramanujan/leaderboard"))
+                    .query(&params),
+            )?
+        };
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        Self::decode_response(resp)
+    }
+
+    pub fn start_ramanujan_exam(
+        &self,
+        problem_id: &str,
+        tier: &str,
+        perturbed: bool,
+        engine: &str,
+        harness: &str,
+        model_name: &str,
+    ) -> Result<(crate::models::RamanujanExamRecord, crate::models::RamanujanProblem), OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            exam: crate::models::RamanujanExamRecord,
+            problem: crate::models::RamanujanProblem,
+        }
+        let auth = self.auth_header()?;
+        let body = json!({
+            "problemId": problem_id.trim(),
+            "tier": tier.trim(),
+            "perturbed": perturbed,
+            "engine": engine.trim(),
+            "harness": harness.trim(),
+            "modelName": model_name.trim(),
+        });
+        let resp = self
+            .http
+            .post(self.url("/api/v1/ramanujan/exams"))
+            .header("Authorization", auth)
+            .json(&body)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let parsed: Resp = Self::decode_response(resp)?;
+        Ok((parsed.exam, parsed.problem))
+    }
+
+    pub fn seal_ramanujan_exam(
+        &self,
+        exam_id: &str,
+        dut_sha256: &str,
+        harness: &str,
+        model_name: &str,
+        audit: &crate::models::RamanujanSessionAudit,
+    ) -> Result<crate::models::RamanujanExamRecord, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            exam: crate::models::RamanujanExamRecord,
+        }
+        let auth = self.auth_header()?;
+        let body = json!({
+            "dutSha256": dut_sha256,
+            "harness": harness,
+            "modelName": model_name,
+            "sessionAudit": audit,
+        });
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/ramanujan/exams/{}/seal", exam_id.trim())))
+            .header("Authorization", auth)
+            .json(&body)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let parsed: Resp = Self::decode_response(resp)?;
+        Ok(parsed.exam)
+    }
+
+    pub fn submit_ramanujan_result(
+        &self,
+        exam_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<crate::models::RamanujanExamRecord, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            exam: crate::models::RamanujanExamRecord,
+        }
+        let auth = self.auth_header()?;
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/v1/ramanujan/exams/{}/result", exam_id.trim())))
+            .header("Authorization", auth)
+            .json(body)
+            .send()
+            .map_err(|e| OicError::Network(e.to_string()))?;
+        let parsed: Resp = Self::decode_response(resp)?;
+        Ok(parsed.exam)
+    }
+
+    pub fn get_ramanujan_exam(&self, exam_id: &str) -> Result<crate::models::RamanujanExamRecord, OicError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            exam: crate::models::RamanujanExamRecord,
+        }
+        let path = format!("/api/v1/ramanujan/exams/{}", exam_id.trim());
+        let req = if let Ok(auth) = self.auth_header() {
+            self.http.get(self.url(&path)).header("Authorization", auth)
+        } else {
+            self.attach_flow_only(self.http.get(self.url(&path)))?
+        };
+        let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
+        let parsed: Resp = Self::decode_response(resp)?;
+        Ok(parsed.exam)
+    }
+
     /// Best-effort non-blocking telemetry beacon for local CLI commands (silently ignored when offline or disabled).
     pub fn emit_cli_event(&self, event_type: &str, path: &str, target_id: Option<&str>) {
         let ctx = telemetry::context();

@@ -617,6 +617,9 @@ description: OpenIC-Lab IC design, ChipHub publishing (`oic design`), interactiv
    - Whenever an open-PDK project (for **either** a benchmark report OR ChipHub, in ANY directory) has SPICE/Spectre netlists (`.sp`/`.scs`) without Xschem `.sch` files and the user asks to generate/render schematics from netlists, call `oic schematic spec` (or MCP `oic_schematic_spec`) first to load the exact TedBrain ChipViewer `DbLoadPayload` + `chip-viewer.pdk-style/1` + Virtuoso analog/hierarchical drawing rules.
    - Synthesize clean, LVS-verified Virtuoso-style schematics (local `VDD`/`VSS` symbols, inward-facing current mirrors, symmetric diff pairs, bused large arrays, `props.openicHitBoxes` for double-click sub-block drill-down) into `<top>.sch.json` at any path that fits the user's existing repo layout (e.g. alongside the netlist or under `.openic/`; never move existing project files), and register that exact relative path in `openic.design.json`.
    - Always verify with `oic schematic check <path/to/top.sch.json> --netlist <netlist...>` (or MCP `oic_schematic_check`) before committing and publishing!
+8. **Ramanujan Bench — Zero-Iteration One-Shot Exam Iron Law (`oic ramanujan`)**
+   - If `.oic/ramanujan/active_exam.json` exists or the user asks you to solve a Ramanujan Bench `TASK.md`: **NEVER call any simulator (`ngspice`, `spectre`, `hspice`, `iverilog`, `verilator`, `yosys`, `sby`, `openroad`), Python script, or shell tool to iterate or calculate!**
+   - Derive the complete circuit purely analytically ("by inspection / 注意到") in **ONE single turn**, write ONLY `dut.sp` (SPICE `.subckt`) or `dut.v` (synthesizable Verilog module) obeying the exact port contract, and stop so the user can seal & grade it in a single pass via `oic ramanujan submit`.
 "#
     )
 }
@@ -821,6 +824,10 @@ pub fn setup_agent_workspace(cwd: &Path, target: &str) -> Result<Vec<PathBuf>, O
                     "Bash(oic design ls*)",
                     "Bash(oic design inspect*)",
                     "Bash(oic schematic*)",
+                    "Bash(oic ramanujan ls*)",
+                    "Bash(oic ramanujan inspect*)",
+                    "Bash(oic ramanujan audit*)",
+                    "Bash(oic ramanujan leaderboard*)",
                     "Bash(oic agent hook-poll*)",
                     "Bash(oic agent hook-event*)",
                     "mcp__openic__*"
