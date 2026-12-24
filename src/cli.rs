@@ -257,7 +257,7 @@ pub enum Commands {
         action: SchematicCommands,
     },
 
-    /// OpenIC Bench — standardized multi-suite IC benchmarks (Ramanujan, AnalogPortBench, and hosted community suites)
+    /// OpenIC Bench — standardized multi-suite IC benchmarks (Ramanujan, AnalogPortingBench, and hosted community suites)
     #[command(visible_alias = "ramanujan", alias = "rmj")]
     Bench {
         #[command(subcommand)]

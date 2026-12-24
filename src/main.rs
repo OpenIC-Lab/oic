@@ -2710,6 +2710,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     "schemaVersion": "openic-bench/v1",
                     "slug": norm_slug,
                     "hostingMode": if is_hosted { "hosted" } else { "external" },
+                    "origin": if is_hosted { "community" } else { "external" },
                     "name": name.trim(),
                     "nameZh": name.trim(),
                     "tagline": "Concise one-line description of your IC benchmark",

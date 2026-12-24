@@ -829,6 +829,8 @@ pub struct BenchSuite {
     pub slug: String,
     #[serde(default)]
     pub hosting_mode: String,
+    #[serde(default)]
+    pub origin: String,
     pub name: String,
     #[serde(default)]
     pub name_zh: String,
