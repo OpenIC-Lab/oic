@@ -687,8 +687,11 @@ pub enum RamanujanCommands {
 
     /// Commit-Before-Verify: audit local session, seal DUT SHA-256 on server, run 1-pass Docker/OpenPDK check, and submit verdict
     Submit {
-        /// Path to the single-shot circuit file (`dut.sp` or `dut.v`)
-        dut: PathBuf,
+        /// Path to the single-shot circuit file (`dut.sp` or `dut.v`); optional if `--infeasible` is specified
+        dut: Option<PathBuf>,
+        /// Declare the target specification physically infeasible with a concise closed-form derivation (>= 24 chars)
+        #[arg(long)]
+        infeasible: Option<String>,
         /// Verification engine override (`auto` | `docker` | `in-container` | `commercial-openpdk`)
         #[arg(long)]
         engine: Option<String>,
@@ -1352,6 +1355,25 @@ mod tests {
             Commands::Agent {
                 action: AgentCommands::HookEvent {
                     notify: true,
+                    ..
+                }
+            }
+        ));
+
+        let rmj_inf = Cli::try_parse_from([
+            "oic",
+            "ramanujan",
+            "submit",
+            "--infeasible",
+            "Weak-inversion Vt*ln(20) bound proves Vmin >= 35.5mV > 32mV target",
+        ])
+        .expect("should parse oic ramanujan submit --infeasible");
+        assert!(matches!(
+            rmj_inf.command,
+            Commands::Ramanujan {
+                action: RamanujanCommands::Submit {
+                    dut: None,
+                    infeasible: Some(_),
                     ..
                 }
             }

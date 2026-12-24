@@ -806,6 +806,12 @@ pub struct RamanujanProblem {
     pub id: String,
     pub track: String,
     pub level: String,
+    #[serde(default)]
+    pub task_mode: String,
+    #[serde(default)]
+    pub pdk_family: String,
+    #[serde(default)]
+    pub source_attribution: String,
     pub title: String,
     #[serde(default)]
     pub title_zh: String,
@@ -847,6 +853,10 @@ pub struct RamanujanProblem {
     pub metrics: Vec<RamanujanMetricSpec>,
     #[serde(default)]
     pub constraints: Vec<String>,
+    #[serde(default)]
+    pub source_reference: String,
+    #[serde(default)]
+    pub topology_template: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -946,6 +956,12 @@ pub struct RamanujanExamRecord {
     #[serde(default)]
     pub status: String,
     #[serde(default)]
+    pub task_mode: String,
+    #[serde(default)]
+    pub grade_tier: String,
+    #[serde(default)]
+    pub infeasible_declared: bool,
+    #[serde(default)]
     pub dut_sha256: String,
     #[serde(default)]
     pub dut_source: String,
@@ -996,6 +1012,14 @@ pub struct RamanujanLeaderboardEntry {
     pub total_started: i32,
     #[serde(default)]
     pub disqualified_count: i32,
+    #[serde(default)]
+    pub grade_p_count: i32,
+    #[serde(default)]
+    pub grade_f_count: i32,
+    #[serde(default)]
+    pub grade_d_count: i32,
+    #[serde(default)]
+    pub grade_i_count: i32,
     #[serde(default)]
     pub avg_score: f64,
     #[serde(default)]

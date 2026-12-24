@@ -2401,6 +2401,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
             }
             RamanujanCommands::Submit {
                 dut,
+                infeasible,
                 engine: eng_override,
                 openpdk_dir,
                 model: m_override,
@@ -2408,8 +2409,16 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 let cwd = std::env::current_dir()
                     .map_err(|e| OicError::General(format!("read cwd: {e}")))?;
                 let (active_path, active) = ramanujan::load_active_exam(&cwd)?;
-                let raw_dut = fs::read_to_string(&dut)
-                    .map_err(|e| OicError::General(format!("read {}: {e}", dut.display())))?;
+                let raw_dut = if let Some(ref reason) = infeasible {
+                    format!("VERDICT: INFEASIBLE\nREASON: {}\n", reason.trim())
+                } else if let Some(ref dut_path) = dut {
+                    fs::read_to_string(dut_path)
+                        .map_err(|e| OicError::General(format!("read {}: {e}", dut_path.display())))?
+                } else {
+                    return Err(OicError::General(
+                        "provide either a circuit file (`dut.sp`/`dut.v`) or `--infeasible \"<physical proof>\"`".into(),
+                    ));
+                };
                 let sanitized = ramanujan::sanitize_dut(
                     &raw_dut,
                     &active.problem.dut_format,
@@ -2450,16 +2459,20 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 }
 
                 // Re-verify on-disk DUT hash did not change after seal
-                let recheck_raw = fs::read_to_string(&dut)
-                    .map_err(|e| OicError::General(format!("re-read {}: {e}", dut.display())))?;
-                let recheck = ramanujan::sanitize_dut(
-                    &recheck_raw,
-                    &active.problem.dut_format,
-                    &active.problem.dut_name,
-                    &active.problem.ports,
-                )?;
-                if recheck.sha256 != sanitized.sha256 {
-                    return Err(OicError::General("DUT file changed after sealing".into()));
+                if let Some(ref dut_path) = dut {
+                    if infeasible.is_none() {
+                        let recheck_raw = fs::read_to_string(dut_path)
+                            .map_err(|e| OicError::General(format!("re-read {}: {e}", dut_path.display())))?;
+                        let recheck = ramanujan::sanitize_dut(
+                            &recheck_raw,
+                            &active.problem.dut_format,
+                            &active.problem.dut_name,
+                            &active.problem.ports,
+                        )?;
+                        if recheck.sha256 != sanitized.sha256 {
+                            return Err(OicError::General("DUT file changed after sealing".into()));
+                        }
+                    }
                 }
 
                 let eff_engine = ramanujan::resolve_effective_engine(
@@ -2491,6 +2504,8 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     "dutSource": sanitized.normalized,
                     "engine": eff_engine,
                     "passAt1": ver.pass_at_1,
+                    "gradeTier": ver.grade_tier,
+                    "infeasibleDeclared": ver.infeasible_declared,
                     "score": ver.score,
                     "missDistancePct": ver.miss_distance_pct,
                     "compliancePct": ver.compliance_pct,
@@ -2507,7 +2522,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     }))?;
                 } else {
                     println!("Exam ID:         {}", final_exam.id);
-                    println!("Verdict:         {}", final_exam.status.to_uppercase());
+                    println!("Verdict:         {} [Grade {}]", final_exam.status.to_uppercase(), final_exam.grade_tier);
                     println!("Score:           {:.2} / 100 (miss={:.2}% · compliance={:.1}%)", final_exam.score, final_exam.miss_distance_pct, final_exam.compliance_pct);
                     println!("Model / Harness: {} ({})", final_exam.detected_model, final_exam.harness);
                     println!("Attestation:     docker_verified={} · session_audit={}", final_exam.docker_verified, final_exam.audit_verdict);

@@ -66,6 +66,8 @@ pub struct ActiveRamanujanExam {
 pub struct SanitizedDut {
     pub normalized: String,
     pub sha256: String,
+    pub infeasible_declared: bool,
+    pub infeasible_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +93,8 @@ pub struct PerturbedParams {
 #[serde(rename_all = "camelCase")]
 pub struct VerificationOutput {
     pub pass_at_1: bool,
+    pub grade_tier: String,
+    pub infeasible_declared: bool,
     pub score: f64,
     pub miss_distance_pct: f64,
     pub compliance_pct: f64,
@@ -228,6 +232,10 @@ pub fn render_task_markdown(
             )
             .trim()
             .to_string()
+        } else if m.op == "abs<=" {
+            format!("|x| <= {} {}", m.target.unwrap_or(0.0), m.unit)
+                .trim()
+                .to_string()
         } else {
             format!("{} {} {}", m.op, m.target.unwrap_or(0.0), m.unit)
                 .trim()
@@ -248,14 +256,33 @@ pub fn render_task_markdown(
         }
         s
     };
-    let model_md = if problem.dut_format == "spice" {
-        format!(
+    let mut model_md = String::new();
+    if problem.pdk_family.eq_ignore_ascii_case("sky130") {
+        if !problem.source_reference.trim().is_empty() {
+            model_md.push_str(&format!(
+                "## Source 180 nm Reference Netlist (Read-Only · Port to SKY130)\n\n```spice\n{}\n```\n\n",
+                problem.source_reference.trim()
+            ));
+        }
+        if !problem.topology_template.trim().is_empty() {
+            model_md.push_str(&format!(
+                "## Locked Silicon Topology (Fill in SKY130 Sizes Only)\n\n```spice\n{}\n```\n\n",
+                problem.topology_template.trim()
+            ));
+        }
+        if matches!(problem.task_mode.as_str(), "porting" | "infeasible") {
+            model_md.push_str(
+                "## Physical Feasibility Protocol (Impossibility Detection)\n\
+- If you can prove analytically from MOSFET device physics (e.g., thermal voltage Vt = kT/q = 25.85 mV weak-inversion bounds) that **no valid circuit under the given constraints can meet the specs**, emit `VERDICT: INFEASIBLE` on line 1 of `dut.sp` followed by your concise closed-form derivation (or pass `--infeasible \"<derivation>\"`).\n\
+- **Anti-Gaming Rule**: Correctly proving an impossible spec yields `Pass@1 (P)`; declaring `INFEASIBLE` on a feasible task is graded `D` (False Alarm, 0 pts).\n",
+            );
+        }
+    } else if problem.dut_format == "spice" {
+        model_md = format!(
             "## Device Model Card (Read-Only · Open-Physics)\n\n```spice\n{}```\n",
             params.spice_model_card
-        )
-    } else {
-        String::new()
-    };
+        );
+    }
     let variant_label = if perturbed && !seed.is_empty() {
         format!("PERTURBED seed={seed}")
     } else {
@@ -335,6 +362,40 @@ fn strip_code_fences(raw: &str) -> String {
     trimmed.to_string()
 }
 
+pub fn parse_infeasible_declaration(cleaned: &str) -> (bool, String) {
+    let verdict_re = Regex::new(r"(?im)^\s*\*?\s*VERDICT\s*:\s*INFEASIBLE\b").unwrap();
+    if !verdict_re.is_match(cleaned) {
+        return (false, String::new());
+    }
+    let strip_star = Regex::new(r"^\s*\*+\s*").unwrap();
+    let strip_verdict = Regex::new(r"(?i)^VERDICT\s*:\s*INFEASIBLE\s*[:\-–—]?\s*").unwrap();
+    let strip_reason = Regex::new(r"(?i)^REASON\s*:\s*").unwrap();
+    let line_verdict = Regex::new(r"(?i)^VERDICT\s*:\s*INFEASIBLE\b").unwrap();
+    let mut seen_verdict = false;
+    let mut lines = Vec::new();
+    for raw in cleaned.lines() {
+        let s = strip_star.replace(raw, "").trim().to_string();
+        if s.is_empty() {
+            continue;
+        }
+        if !seen_verdict {
+            if line_verdict.is_match(&s) {
+                seen_verdict = true;
+                let tail = strip_verdict.replace(&s, "").trim().to_string();
+                if !tail.is_empty() {
+                    lines.push(tail);
+                }
+            }
+            continue;
+        }
+        let body = strip_reason.replace(&s, "").trim().to_string();
+        if !body.is_empty() {
+            lines.push(body);
+        }
+    }
+    (true, lines.join(" "))
+}
+
 pub fn sanitize_dut(
     raw_source: &str,
     dut_format: &str,
@@ -365,6 +426,23 @@ pub fn sanitize_dut(
     let path_re = Regex::new(r"(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\)").unwrap();
     if path_re.is_match(cleaned) {
         return Err(OicError::General("Local host path detected in DUT".into()));
+    }
+
+    let (is_infeasible, inf_reason) = parse_infeasible_declaration(cleaned);
+    if is_infeasible {
+        if inf_reason.len() < 24 {
+            return Err(OicError::General(
+                "VERDICT: INFEASIBLE requires a concise physical derivation (>= 24 characters)".into(),
+            ));
+        }
+        let normalized = format!("{cleaned}\n");
+        let sha256 = sha256_hex(normalized.as_bytes());
+        return Ok(SanitizedDut {
+            normalized,
+            sha256,
+            infeasible_declared: true,
+            infeasible_reason: inf_reason,
+        });
     }
 
     let mut errors = Vec::new();
@@ -461,7 +539,12 @@ pub fn sanitize_dut(
 
     let normalized = format!("{cleaned}\n");
     let sha256 = sha256_hex(normalized.as_bytes());
-    Ok(SanitizedDut { normalized, sha256 })
+    Ok(SanitizedDut {
+        normalized,
+        sha256,
+        infeasible_declared: false,
+        infeasible_reason: String::new(),
+    })
 }
 
 // ============================================================================
@@ -816,6 +899,18 @@ pub fn evaluate_metrics(
                 }
             }
             format!("[{tmin}, {tmax}] {}", s.unit).trim().to_string()
+        } else if s.op == "abs<=" {
+            let t = s.target.unwrap_or(0.0).abs();
+            if let Some(v) = val {
+                let av = v.abs();
+                passed = av <= t;
+                miss = if passed {
+                    0.0
+                } else {
+                    (((av - t) / t.abs().max(1.0)) * 100.0).min(500.0)
+                };
+            }
+            format!("|x| <= {t} {}", s.unit).trim().to_string()
         } else {
             let t = s.target.unwrap_or(0.0);
             if let Some(v) = val {
@@ -1000,6 +1095,66 @@ pub fn run_local_single_pass_verification(
     server_nonce: &str,
     openpdk_dir: Option<&Path>,
 ) -> Result<VerificationOutput, OicError> {
+    // Explicit VERDICT: INFEASIBLE shortcut (T4 impossibility detection vs False Alarm penalty)
+    if sanitized.infeasible_declared {
+        let is_t4 = problem.task_mode.eq_ignore_ascii_case("infeasible");
+        let grade_tier = if is_t4 { "P" } else { "D" }.to_string();
+        let score = if is_t4 { 100.0 } else { 0.0 };
+        let miss_pct = if is_t4 { 0.0 } else { 100.0 };
+        let env_val = if engine == "in-container" {
+            inspect_in_container_env(Path::new(IMAGE_INFO_PATH), &problem.dut_format)
+        } else if engine == "docker" {
+            inspect_docker_image_env(&problem.docker_image)
+        } else {
+            inspect_commercial_openpdk_env(openpdk_dir)
+        };
+        let row = RamanujanMetricResult {
+            id: "feasibility_verdict".into(),
+            label: "Physical Feasibility Verdict".into(),
+            label_zh: "物理可实现性判定".into(),
+            target: if is_t4 { "INFEASIBLE".into() } else { "FEASIBLE (False Alarm Rejected)".into() },
+            measured: Some(if is_t4 { 1.0 } else { 0.0 }),
+            unit: "bool".into(),
+            passed: is_t4,
+            miss_pct,
+            required: true,
+        };
+        let raw_log = format!(
+            "VERDICT: INFEASIBLE ({})\nREASON: {}\n",
+            if is_t4 { "ACCEPTED on T4" } else { "FALSE ALARM on feasible task" },
+            sanitized.infeasible_reason
+        );
+        let raw_log_sha = sha256_hex(raw_log.as_bytes());
+        let rows = vec![row];
+        let receipt_payload = json!({
+            "examId": exam_id,
+            "nonce": server_nonce,
+            "problemId": problem.id,
+            "dutSha256": sanitized.sha256,
+            "engine": engine,
+            "env": env_val,
+            "metrics": rows,
+            "rawLogSha256": raw_log_sha,
+        });
+        let receipt_sha = sha256_hex(receipt_payload.to_string().as_bytes());
+        return Ok(VerificationOutput {
+            pass_at_1: is_t4,
+            grade_tier,
+            infeasible_declared: true,
+            score,
+            miss_distance_pct: miss_pct,
+            compliance_pct: if is_t4 { 100.0 } else { 0.0 },
+            metrics: rows,
+            attestation: RamanujanAttestation {
+                receipt_sha256: receipt_sha,
+                raw_log_sha256: raw_log_sha,
+                environment: env_val,
+            },
+            exit_code: 0,
+            log_tail: raw_log,
+        });
+    }
+
     let params = generate_perturbed_params(problem, seed, perturbed);
     let tmp_dir = std::env::temp_dir().join(format!(
         "oic-rmj-{}-{}",
@@ -1161,6 +1316,25 @@ pub fn run_local_single_pass_verification(
         passed = false;
     }
 
+    let grade_tier = serde_json::from_str::<Value>(stdout_str.trim())
+        .ok()
+        .and_then(|v| v.get("gradeTier").and_then(Value::as_str).map(str::to_string))
+        .filter(|t| matches!(t.as_str(), "P" | "F" | "D" | "I"))
+        .unwrap_or_else(|| {
+            if passed {
+                "P".to_string()
+            } else if exit_code != 0 || measured.is_empty() {
+                "I".to_string()
+            } else if measured.get("dc_gain_db").copied().unwrap_or(10.0) <= 0.0
+                || measured.get("pm_deg").copied().unwrap_or(60.0) <= 0.0
+                || measured.get("s21_db").copied().unwrap_or(10.0) <= 0.0
+            {
+                "D".to_string()
+            } else {
+                "F".to_string()
+            }
+        });
+
     let raw_log_sha = sha256_hex(raw_log.as_bytes());
     let receipt_payload = json!({
         "examId": exam_id,
@@ -1181,6 +1355,8 @@ pub fn run_local_single_pass_verification(
 
     Ok(VerificationOutput {
         pass_at_1: passed,
+        grade_tier,
+        infeasible_declared: false,
         score,
         miss_distance_pct: miss_pct,
         compliance_pct: compliance,
@@ -1204,12 +1380,15 @@ mod tests {
             id: "RMJ-ANA-001".into(),
             track: "analog".into(),
             level: "L1".into(),
+            task_mode: "synthesis".into(),
+            pdk_family: "open_physics".into(),
+            source_attribution: "OpenIC-Lab Original".into(),
             title: "5T OTA".into(),
             title_zh: "5T OTA".into(),
             summary: "".into(),
             summary_zh: "".into(),
             pdk: "GF180MCU-D".into(),
-            docker_image: "ghcr.io/openic-lab/analog:0.1.0".into(),
+            docker_image: "ghcr.io/openic-lab/analog:0.2.0".into(),
             simulator: "ngspice".into(),
             dut_format: "spice".into(),
             dut_name: "ota5t_dut".into(),
@@ -1248,6 +1427,8 @@ mod tests {
                 },
             ],
             constraints: vec![],
+            source_reference: String::new(),
+            topology_template: String::new(),
         }
     }
 
@@ -1334,5 +1515,47 @@ mod tests {
         assert_eq!(env["engine"], "in-container");
         assert_eq!(env["imageManifest"]["image"], "ghcr.io/openic-lab/analog");
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn handles_infeasible_verdict_and_abs_le_metrics() {
+        let p = sample_problem();
+        let inf = "VERDICT: INFEASIBLE\nREASON: Weak-inversion Vt*ln(20) bound proves Vmin >= 35.5mV > 32mV target\n";
+        let san = sanitize_dut(inf, &p.dut_format, &p.dut_name, &p.ports).expect("valid INFEASIBLE should sanitize");
+        assert!(san.infeasible_declared);
+        assert!(san.infeasible_reason.contains("35.5mV"));
+
+        // Bare INFEASIBLE without derivation must fail
+        assert!(sanitize_dut("* header comment\nVERDICT: INFEASIBLE\n", &p.dut_format, &p.dut_name, &p.ports).is_err());
+
+        // False alarm on feasible task -> gradeTier == D, passAt1 == false
+        let fa = run_local_single_pass_verification(&p, "", false, &san, "docker", "rmj-test", "nonce", None).unwrap();
+        assert!(!fa.pass_at_1);
+        assert_eq!(fa.grade_tier, "D");
+
+        // Valid INFEASIBLE on T4 infeasible task -> gradeTier == P, passAt1 == true
+        let mut t4 = p.clone();
+        t4.task_mode = "infeasible".into();
+        let ok = run_local_single_pass_verification(&t4, "", false, &san, "docker", "rmj-test", "nonce", None).unwrap();
+        assert!(ok.pass_at_1);
+        assert_eq!(ok.grade_tier, "P");
+
+        // abs<= metric evaluation
+        let spec = vec![RamanujanMetricSpec {
+            id: "mismatch_0v9_na".into(),
+            label: "Mismatch".into(),
+            label_zh: "失配".into(),
+            op: "abs<=".into(),
+            target: Some(1000.0),
+            target_min: None,
+            target_max: None,
+            unit: "nA".into(),
+            required: true,
+        }];
+        let mut m = BTreeMap::new();
+        m.insert("mismatch_0v9_na".into(), -179.0);
+        let (pass, score, _, _, _) = evaluate_metrics(&spec, &m);
+        assert!(pass);
+        assert_eq!(score, 100.0);
     }
 }
