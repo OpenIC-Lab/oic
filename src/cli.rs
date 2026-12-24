@@ -685,6 +685,12 @@ pub enum RamanujanCommands {
     /// Audit the local Agent session transcript since exam start (verifies 0 simulator calls & single turn)
     Audit,
 
+    /// Gate 0 pure-static syntax, port contract & redaction preflight (zero simulation calls)
+    Check {
+        /// Path to the circuit file (`dut.sp` or `dut.v`) to preflight against the active exam
+        dut: PathBuf,
+    },
+
     /// Commit-Before-Verify: audit local session, seal DUT SHA-256 on server, run 1-pass Docker/OpenPDK check, and submit verdict
     Submit {
         /// Path to the single-shot circuit file (`dut.sp` or `dut.v`); optional if `--infeasible` is specified
@@ -1376,6 +1382,15 @@ mod tests {
                     infeasible: Some(_),
                     ..
                 }
+            }
+        ));
+
+        let rmj_chk = Cli::try_parse_from(["oic", "ramanujan", "check", "dut.sp"])
+            .expect("should parse oic ramanujan check");
+        assert!(matches!(
+            rmj_chk.command,
+            Commands::Ramanujan {
+                action: RamanujanCommands::Check { .. }
             }
         ));
     }

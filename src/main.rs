@@ -2342,7 +2342,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 let task_path = work_dir.join("TASK.md");
                 fs::write(&task_path, task_md)
                     .map_err(|e| OicError::General(format!("write TASK.md: {e}")))?;
-                if prob.dut_format == "spice" {
+                if prob.dut_format == "spice" && !prob.pdk_family.eq_ignore_ascii_case("sky130") {
                     let _ = fs::write(work_dir.join("model_card.sp"), &params.spice_model_card);
                 }
                 let active = ramanujan::ActiveRamanujanExam {
@@ -2374,6 +2374,34 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     eprintln!("Task spec: {} (ZERO simulator/script calls allowed!)", task_path.display());
                     eprintln!("Write your single-shot circuit to {dut_name}, then run: oic ramanujan submit {dut_name}");
                     println!("{}", exam.id);
+                }
+            }
+            RamanujanCommands::Check { dut } => {
+                let cwd = std::env::current_dir()
+                    .map_err(|e| OicError::General(format!("read cwd: {e}")))?;
+                let (_, active) = ramanujan::load_active_exam(&cwd)?;
+                let raw = fs::read_to_string(&dut)
+                    .map_err(|e| OicError::General(format!("read {}: {e}", dut.display())))?;
+                let san = ramanujan::sanitize_dut(
+                    &raw,
+                    &active.problem.dut_format,
+                    &active.problem.dut_name,
+                    &active.problem.ports,
+                )?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({
+                        "ok": true,
+                        "problemId": active.problem.id,
+                        "dutSha256": san.sha256,
+                        "infeasibleDeclared": san.infeasible_declared,
+                    }))?;
+                } else {
+                    println!(
+                        "Gate 0 Static Preflight PASS ({} · sha256={}{})",
+                        active.problem.id,
+                        &san.sha256[..12],
+                        if san.infeasible_declared { " · VERDICT: INFEASIBLE" } else { "" }
+                    );
                 }
             }
             RamanujanCommands::Audit => {

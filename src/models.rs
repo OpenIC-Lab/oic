@@ -800,6 +800,27 @@ pub struct RamanujanMetricSpec {
     pub required: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamanujanSimConfig {
+    #[serde(default)]
+    pub simulator: String,
+    #[serde(default)]
+    pub pdk: String,
+    #[serde(default)]
+    pub options: String,
+    #[serde(default)]
+    pub analyses: Vec<String>,
+    #[serde(default)]
+    pub pvt_corners: Vec<String>,
+    #[serde(default)]
+    pub gates: Vec<String>,
+    #[serde(default)]
+    pub passive_policy: String,
+    #[serde(default)]
+    pub power_accounting: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RamanujanProblem {
@@ -810,6 +831,10 @@ pub struct RamanujanProblem {
     pub task_mode: String,
     #[serde(default)]
     pub pdk_family: String,
+    #[serde(default)]
+    pub pdk_guide_id: String,
+    #[serde(default)]
+    pub pdk_guide: String,
     #[serde(default)]
     pub source_attribution: String,
     pub title: String,
@@ -850,6 +875,10 @@ pub struct RamanujanProblem {
     #[serde(default)]
     pub interface_notes: Vec<String>,
     #[serde(default)]
+    pub sim_config: Option<RamanujanSimConfig>,
+    #[serde(default)]
+    pub standard_testbench: String,
+    #[serde(default)]
     pub metrics: Vec<RamanujanMetricSpec>,
     #[serde(default)]
     pub constraints: Vec<String>,
@@ -865,9 +894,15 @@ pub struct RamanujanCatalog {
     #[serde(default)]
     pub schema_version: String,
     #[serde(default)]
+    pub edition: String,
+    #[serde(default)]
+    pub frozen_at: String,
+    #[serde(default)]
     pub updated_at: String,
     #[serde(default)]
     pub tiers: Vec<RamanujanTierSpec>,
+    #[serde(default)]
+    pub pdk_guides: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub problems: Vec<RamanujanProblem>,
 }

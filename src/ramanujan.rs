@@ -256,6 +256,35 @@ pub fn render_task_markdown(
         }
         s
     };
+    let mut sim_md = String::new();
+    if let Some(cfg) = &problem.sim_config {
+        sim_md.push_str("\n## Standardized Simulation & Signoff Settings\n");
+        if !cfg.simulator.is_empty() {
+            sim_md.push_str(&format!("- **Simulator / Toolchain**: `{}`\n", cfg.simulator));
+        }
+        if !cfg.pdk.is_empty() {
+            sim_md.push_str(&format!("- **PDK**: `{}`\n", cfg.pdk));
+        }
+        if !cfg.options.is_empty() {
+            sim_md.push_str(&format!("- **Convergence & Options**: `{}`\n", cfg.options));
+        }
+        if !cfg.pvt_corners.is_empty() {
+            sim_md.push_str(&format!("- **PVT / Signoff Corners**: `{}`\n", cfg.pvt_corners.join("; ")));
+        }
+        if !cfg.analyses.is_empty() {
+            sim_md.push_str(&format!("- **Analyses**: `{}`\n", cfg.analyses.join("; ")));
+        }
+        if !cfg.gates.is_empty() {
+            sim_md.push_str(&format!("- **Fail-Fast Signoff Gates**: `{}`\n", cfg.gates.join(" -> ")));
+        }
+        if !cfg.passive_policy.is_empty() {
+            sim_md.push_str(&format!("- **Passive & Device Policy**: {}\n", cfg.passive_policy));
+        }
+        if !cfg.power_accounting.is_empty() {
+            sim_md.push_str(&format!("- **Power Accounting**: {}\n", cfg.power_accounting));
+        }
+    }
+
     let mut model_md = String::new();
     if problem.pdk_family.eq_ignore_ascii_case("sky130") {
         if !problem.source_reference.trim().is_empty() {
@@ -274,14 +303,29 @@ pub fn render_task_markdown(
             model_md.push_str(
                 "## Physical Feasibility Protocol (Impossibility Detection)\n\
 - If you can prove analytically from MOSFET device physics (e.g., thermal voltage Vt = kT/q = 25.85 mV weak-inversion bounds) that **no valid circuit under the given constraints can meet the specs**, emit `VERDICT: INFEASIBLE` on line 1 of `dut.sp` followed by your concise closed-form derivation (or pass `--infeasible \"<derivation>\"`).\n\
-- **Anti-Gaming Rule**: Correctly proving an impossible spec yields `Pass@1 (P)`; declaring `INFEASIBLE` on a feasible task is graded `D` (False Alarm, 0 pts).\n",
+- **Anti-Gaming Rule**: Correctly proving an impossible spec yields `Pass@1 (P)`; declaring `INFEASIBLE` on a feasible task is graded `D` (False Alarm, 0 pts).\n\n",
             );
         }
     } else if problem.dut_format == "spice" {
         model_md = format!(
-            "## Device Model Card (Read-Only · Open-Physics)\n\n```spice\n{}```\n",
+            "## Device Model Card (Read-Only · Open-Physics)\n\n```spice\n{}```\n\n",
             params.spice_model_card
         );
+    }
+    if !problem.standard_testbench.trim().is_empty() {
+        let tb_lang = if problem.dut_format == "spice" { "spice" } else { "systemverilog" };
+        model_md.push_str(&format!(
+            "## Standardized Reference Testbench (Read-Only · DO NOT Execute Locally)\n\n\
+> Provided strictly so the exact measurement topology, biasing, loads, `.options`, and noise/settling windows are 100% unambiguous. **ZERO simulator calls are permitted during the exam.**\n\n\
+```{tb_lang}\n{}\n```\n\n",
+            problem.standard_testbench.trim()
+        ));
+    }
+    if !problem.pdk_guide.trim().is_empty() {
+        model_md.push_str(&format!(
+            "## PDK & Netlist Reference Guide\n\n{}\n",
+            problem.pdk_guide.trim()
+        ));
     }
     let variant_label = if perturbed && !seed.is_empty() {
         format!("PERTURBED seed={seed}")
@@ -305,7 +349,7 @@ pub fn render_task_markdown(
 - **Official Docker Image**: `{}`\n\n\
 ## Target Specifications (All Required for Pass@1)\n\
 {metrics_md}\
-{iface_md}\n\
+{iface_md}{sim_md}\n\
 ## Hard Constraints\n\
 {cons_md}\n\
 {model_md}",
@@ -1382,6 +1426,8 @@ mod tests {
             level: "L1".into(),
             task_mode: "synthesis".into(),
             pdk_family: "open_physics".into(),
+            pdk_guide_id: "open_physics".into(),
+            pdk_guide: "### Open-Physics Guide\nUse nmos_rmj / pmos_rmj.".into(),
             source_attribution: "OpenIC-Lab Original".into(),
             title: "5T OTA".into(),
             title_zh: "5T OTA".into(),
@@ -1402,6 +1448,17 @@ mod tests {
             clock_period_ns: 0.0,
             center_freq_ghz: 0.0,
             interface_notes: vec![],
+            sim_config: Some(crate::models::RamanujanSimConfig {
+                simulator: "ngspice 42".into(),
+                pdk: "Open-Physics".into(),
+                options: ".options reltol=2e-4 abstol=1e-12 vntol=1e-6".into(),
+                analyses: vec!["OP + AC".into()],
+                pvt_corners: vec!["Canonical 27C".into()],
+                gates: vec!["Gate 0".into(), "Gate 1".into()],
+                passive_policy: "0.5ohm-10Mohm, 1fF-50pF".into(),
+                power_accounting: "Full rail".into(),
+            }),
+            standard_testbench: "* Standardized TB\n.include \"dut.sp\"\n.end".into(),
             metrics: vec![
                 RamanujanMetricSpec {
                     id: "dc_gain_db".into(),
@@ -1515,6 +1572,13 @@ mod tests {
         assert_eq!(env["engine"], "in-container");
         assert_eq!(env["imageManifest"]["image"], "ghcr.io/openic-lab/analog");
         let _ = fs::remove_file(&tmp);
+
+        let p = sample_problem();
+        let params = generate_perturbed_params(&p, "", false);
+        let md = render_task_markdown(&p, &params, "instant", "rmj-1", false, "");
+        assert!(md.contains("Standardized Simulation & Signoff Settings"));
+        assert!(md.contains("Standardized Reference Testbench"));
+        assert!(md.contains("PDK & Netlist Reference Guide"));
     }
 
     #[test]
