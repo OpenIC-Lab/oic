@@ -1,5 +1,5 @@
 //! OpenIC Ramanujan Bench (`oic ramanujan`) — local zero-iteration one-shot exam engine:
-//! - Deterministic open-physics PDK perturbation card generation (1:1 with `openic-ramanujan`)
+//! - Deterministic real SKY130 BSIM4 / Nangate45 boundary & corner perturbation (1:1 with `openic-ramanujan`)
 //! - Local multi-harness Agent Session Transcript Auditor (Claude Code, Codex, Antigravity, Gemini CLI, OpenCode)
 //! - Pre-execution SPICE/Verilog static sanitizer & Commit-Before-Verify SHA-256 sealing
 //! - Hardened single-pass verification via official `ghcr.io/openic-lab/*` Docker (with RepoDigest attestation)
@@ -73,19 +73,15 @@ pub struct SanitizedDut {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerturbedParams {
+    pub corner: String,
+    pub temp_c: f64,
     pub vdd: f64,
-    pub vthn: f64,
-    pub vthp: f64,
-    pub u0n: f64,
-    pub u0p: f64,
-    pub tox_nm: f64,
-    pub lambda_n: f64,
-    pub lambda_p: f64,
     pub load_cap_pf: f64,
+    pub bias_current_ua: f64,
     pub center_freq_ghz: f64,
     pub inductor_q: f64,
     pub clock_period_ns: f64,
-    pub spice_model_card: String,
+    pub rf_inductor_subckt: String,
     pub summary: String,
 }
 
@@ -129,85 +125,82 @@ fn unit_float(seed_bytes: &[u8], idx: u32) -> f64 {
     (val as f64 / (u64::MAX as f64)) * 2.0 - 1.0
 }
 
+fn pick_sky130_corner(seed_bytes: &[u8], idx: u32) -> &'static str {
+    const CORNERS: [&str; 5] = ["tt", "ss", "ff", "sf", "fs"];
+    let mut buf = Vec::with_capacity(seed_bytes.len() + 4);
+    buf.extend_from_slice(seed_bytes);
+    buf.extend_from_slice(&idx.to_be_bytes());
+    let d = digest::digest(&digest::SHA256, &buf);
+    let mut first8 = [0u8; 8];
+    first8.copy_from_slice(&d.as_ref()[..8]);
+    let val = u64::from_be_bytes(first8);
+    CORNERS[(val as usize) % CORNERS.len()]
+}
+
 pub fn generate_perturbed_params(
     problem: &RamanujanProblem,
     seed: &str,
     perturbed: bool,
 ) -> PerturbedParams {
     let base_vdd = if problem.supply_v > 0.0 { problem.supply_v } else { 1.8 };
-    let base_cl = if problem.load_cap_pf > 0.0 { problem.load_cap_pf } else { 2.0 };
+    let base_cl = if problem.load_cap_pf > 0.0 { problem.load_cap_pf } else { 1.0 };
+    let base_ibias = if problem.bias_current_ua > 0.0 { problem.bias_current_ua } else { 20.0 };
     let base_f0 = if problem.center_freq_ghz > 0.0 { problem.center_freq_ghz } else { 2.4 };
     let base_clk = if problem.clock_period_ns > 0.0 { problem.clock_period_ns } else { 2.5 };
 
+    let mut corner = "tt".to_string();
+    let mut temp_c = 27.0;
     let mut vdd = base_vdd;
-    let mut vthn = 0.42;
-    let mut vthp = -0.45;
-    let mut u0n = 350.0;
-    let mut u0p = 125.0;
-    let mut tox_nm = 4.1;
-    let mut lambda_n = 0.08;
-    let mut lambda_p = 0.10;
     let mut load_cap_pf = base_cl;
+    let mut bias_current_ua = base_ibias;
     let mut center_freq_ghz = base_f0;
     let mut inductor_q = 10.0;
     let mut clock_period_ns = base_clk;
 
     let seed_trim = seed.trim();
     if perturbed && !seed_trim.is_empty() {
-        let sb = format!("openic-ramanujan:{}:{seed_trim}", problem.id);
+        let sb = format!("openic-ramanujan-sky130:{}:{seed_trim}", problem.id);
         let b = sb.as_bytes();
-        vdd = round_n(base_vdd * (1.0 + 0.10 * unit_float(b, 1)), 2);
-        vthn = round_n(0.42 * (1.0 + 0.16 * unit_float(b, 2)), 3);
-        vthp = round_n(-0.45 * (1.0 + 0.16 * unit_float(b, 3)), 3);
-        u0n = round_n(350.0 * (1.0 + 0.22 * unit_float(b, 4)), 1);
-        u0p = round_n(125.0 * (1.0 + 0.22 * unit_float(b, 5)), 1);
-        tox_nm = round_n(4.1 * (1.0 + 0.12 * unit_float(b, 6)), 2);
-        lambda_n = round_n(0.08 * (1.0 + 0.25 * unit_float(b, 7)), 3);
-        lambda_p = round_n(0.10 * (1.0 + 0.25 * unit_float(b, 8)), 3);
-        load_cap_pf = round_n((base_cl * (1.0 + 0.35 * unit_float(b, 9))).max(0.5), 2);
-        center_freq_ghz = round_n((base_f0 * (1.0 + 0.15 * unit_float(b, 10))).max(0.8), 2);
-        inductor_q = round_n((10.0 * (1.0 + 0.25 * unit_float(b, 11))).max(6.0), 1);
-        clock_period_ns = round_n((base_clk * (1.0 + 0.18 * unit_float(b, 12))).max(1.5), 2);
+        corner = pick_sky130_corner(b, 1).to_string();
+        temp_c = round_n(27.0 + 45.0 * unit_float(b, 2), 1);
+        vdd = round_n(base_vdd * (1.0 + 0.06 * unit_float(b, 3)), 3);
+        load_cap_pf = round_n((base_cl * (1.0 + 0.30 * unit_float(b, 4))).max(0.4), 2);
+        bias_current_ua = round_n((base_ibias * (1.0 + 0.20 * unit_float(b, 5))).max(5.0), 1);
+        center_freq_ghz = round_n((base_f0 * (1.0 + 0.10 * unit_float(b, 6))).max(1.0), 2);
+        inductor_q = round_n((10.0 * (1.0 + 0.20 * unit_float(b, 7))).max(7.0), 1);
+        clock_period_ns = round_n((base_clk * (1.0 + 0.18 * unit_float(b, 8))).max(1.5), 2);
     }
 
-    let cox = 3.453e-11 / (tox_nm * 1e-9);
-    let kpn = round_n(u0n * 1e-4 * cox * 1e6, 2);
-    let kpp = round_n(u0p * 1e-4 * cox * 1e6, 2);
-    let tag = if perturbed && !seed_trim.is_empty() {
-        format!("PERTURBED seed={seed_trim}")
+    let rf_inductor_subckt = if problem.track == "rf" {
+        let w0 = 2.0 * std::f64::consts::PI * center_freq_ghz * 1e9;
+        format!(
+            "* On-chip finite-Q inductor helper (Q={inductor_q} at f0={center_freq_ghz}GHz; raw L* also receives Rser=2*pi*f0*L/Q)\n\
+.subckt ind_rmj p n val=1n\n\
+L_core p mid {{val}}\n\
+R_loss mid n {{({w0:.6e} * val) / {inductor_q}}}\n\
+.ends ind_rmj\n"
+        )
     } else {
-        "CANONICAL".to_string()
+        String::new()
     };
 
-    let spice_model_card = format!(
-        "* OpenIC Ramanujan Open-Physics Model Card ({} · {tag})\n\
-* Nominal summary: VDD={vdd}V, Vthn={vthn}V, Vthp={vthp}V, KPn={kpn}uA/V^2, KPp={kpp}uA/V^2, tox={tox_nm}nm, Lmin=0.18u\n\
-.model nmos_rmj nmos (level=1 vto={vthn} kp={kpn}u gamma=0.45 phi=0.72 lambda={lambda_n} cgso=2.2e-10 cgdo=2.2e-10 cj=9.5e-4 cjsw=2.4e-10 tox={tox_nm}e-9)\n\
-.model pmos_rmj pmos (level=1 vto={vthp} kp={kpp}u gamma=0.48 phi=0.72 lambda={lambda_p} cgso=2.0e-10 cgdo=2.0e-10 cj=1.0e-3 cjsw=2.2e-10 tox={tox_nm}e-9)\n\
-.model pnp_rmj pnp (is=1.2e-16 bf=4.5 vaf=45 eg=1.16 xti=3.0 rb=80 rc=40)\n",
-        problem.id
-    );
-
+    let corner_up = corner.to_ascii_uppercase();
     let summary = match problem.track.as_str() {
-        "digital" => format!("clk={clock_period_ns}ns ({:.1} MHz)", 1000.0 / clock_period_ns),
-        "rf" => format!("VDD={vdd}V, f0={center_freq_ghz}GHz, Q={inductor_q}, Vthn={vthn}V, KPn={kpn}uA/V^2"),
-        _ => format!("VDD={vdd}V, CL={load_cap_pf}pF, Vthn={vthn}V, Vthp={vthp}V, KPn={kpn}uA/V^2, KPp={kpp}uA/V^2"),
+        "digital" => format!("Nangate45 · clk={clock_period_ns}ns ({:.1} MHz)", 1000.0 / clock_period_ns),
+        "rf" => format!("SKY130 {corner_up} · VDD={vdd}V · T={temp_c}°C · f0={center_freq_ghz}GHz · Q={inductor_q}"),
+        _ => format!("SKY130 {corner_up} · VDD={vdd}V · T={temp_c}°C · CL={load_cap_pf}pF · Ibias={bias_current_ua}uA"),
     };
 
     PerturbedParams {
+        corner,
+        temp_c,
         vdd,
-        vthn,
-        vthp,
-        u0n,
-        u0p,
-        tox_nm,
-        lambda_n,
-        lambda_p,
         load_cap_pf,
+        bias_current_ua,
         center_freq_ghz,
         inductor_q,
         clock_period_ns,
-        spice_model_card,
+        rf_inductor_subckt,
         summary,
     }
 }
@@ -286,7 +279,7 @@ pub fn render_task_markdown(
     }
 
     let mut model_md = String::new();
-    if problem.pdk_family.eq_ignore_ascii_case("sky130") {
+    if problem.dut_format == "spice" {
         if !problem.source_reference.trim().is_empty() {
             model_md.push_str(&format!(
                 "## Source 180 nm Reference Netlist (Read-Only · Port to SKY130)\n\n```spice\n{}\n```\n\n",
@@ -306,11 +299,12 @@ pub fn render_task_markdown(
 - **Anti-Gaming Rule**: Correctly proving an impossible spec yields `Pass@1 (P)`; declaring `INFEASIBLE` on a feasible task is graded `D` (False Alarm, 0 pts).\n\n",
             );
         }
-    } else if problem.dut_format == "spice" {
-        model_md = format!(
-            "## Device Model Card (Read-Only · Open-Physics)\n\n```spice\n{}```\n\n",
-            params.spice_model_card
-        );
+        if !params.rf_inductor_subckt.trim().is_empty() {
+            model_md.push_str(&format!(
+                "## On-Chip Finite-Q Inductor Helper (RF Track)\n\n```spice\n{}```\n\n",
+                params.rf_inductor_subckt
+            ));
+        }
     }
     if !problem.standard_testbench.trim().is_empty() {
         let tb_lang = if problem.dut_format == "spice" { "spice" } else { "systemverilog" };
@@ -460,7 +454,7 @@ pub fn sanitize_dut(
     let commercial_re = Regex::new(r"(?i)\b(tsmc\s*\d*n?m?|smic\s*\d*n?m?|umc\s*\d*n?m?|gf12|gf22|gf28|samsung\s*\d+nm|intel\s*18a|nch_[a-z0-9_]+_mac|pch_[a-z0-9_]+_mac)\b").unwrap();
     if commercial_re.is_match(cleaned) {
         return Err(OicError::General(
-            "Commercial/NDA foundry or proprietary device model detected; Ramanujan Bench allows open-physics / OpenPDK only".into(),
+            "Commercial/NDA foundry or proprietary device model detected; Ramanujan Bench allows SKY130 / OpenPDK only".into(),
         ));
     }
     let secret_re = Regex::new(r"(?i)(\b(oic_[a-z0-9_-]{12,}|tbos_[a-z0-9_-]{12,}|sk-[a-z0-9]{20,}|ghp_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----)").unwrap();
@@ -1329,11 +1323,13 @@ pub fn run_local_single_pass_verification(
         if let Ok(custom_cmd) = std::env::var("OPENIC_RMJ_COMMERCIAL_CMD") {
             let trimmed = custom_cmd.trim();
             if !trimmed.is_empty() {
-                let _ = fs::write(tmp_dir.join("model_card.sp"), &params.spice_model_card);
                 let out = Command::new("sh")
                     .args(["-c", trimmed])
                     .env("RMJ_PROBLEM_ID", &problem.id)
                     .env("RMJ_DUT_FILE", &dut_path)
+                    .env("RMJ_CORNER", &params.corner)
+                    .env("RMJ_VDD", format!("{}", params.vdd))
+                    .env("RMJ_TEMP_C", format!("{}", params.temp_c))
                     .current_dir(&tmp_dir)
                     .output();
                 match out {
@@ -1425,15 +1421,15 @@ mod tests {
             track: "analog".into(),
             level: "L1".into(),
             task_mode: "synthesis".into(),
-            pdk_family: "open_physics".into(),
-            pdk_guide_id: "open_physics".into(),
-            pdk_guide: "### Open-Physics Guide\nUse nmos_rmj / pmos_rmj.".into(),
+            pdk_family: "sky130".into(),
+            pdk_guide_id: "sky130".into(),
+            pdk_guide: "### SkyWater SKY130 Guide\nUse sky130_fd_pr__nfet_01v8 / pfet_01v8 (scale=1u).".into(),
             source_attribution: "OpenIC-Lab Original".into(),
             title: "5T OTA".into(),
             title_zh: "5T OTA".into(),
             summary: "".into(),
             summary_zh: "".into(),
-            pdk: "GF180MCU-D".into(),
+            pdk: "SkyWater SKY130 (sky130A BSIM4)".into(),
             docker_image: "ghcr.io/openic-lab/analog:0.2.0".into(),
             simulator: "ngspice".into(),
             dut_format: "spice".into(),
@@ -1492,14 +1488,14 @@ mod tests {
     #[test]
     fn sanitizes_spice_and_blocks_control_injection() {
         let p = sample_problem();
-        let good = ".subckt ota5t_dut vdd vss vinp vinn vout ibias\nM1 n1 vinp t vss nmos_rmj W=10u L=0.5u\n.ends\n";
+        let good = ".subckt ota5t_dut vdd vss vinp vinn vout ibias\nXM1 vout vinn t vss sky130_fd_pr__nfet_01v8_lvt L=0.5 W=24 nf=4 m=1\n.ends\n";
         let ok = sanitize_dut(good, &p.dut_format, &p.dut_name, &p.ports).expect("clean DUT should pass");
         assert_eq!(ok.sha256.len(), 64);
 
         let evil = format!("{good}\n.control\nshell id\n.endc\n");
         assert!(sanitize_dut(&evil, &p.dut_format, &p.dut_name, &p.ports).is_err());
 
-        let nda = good.replace("nmos_rmj", "nch_18_mac");
+        let nda = good.replace("sky130_fd_pr__nfet_01v8_lvt", "nch_18_mac");
         assert!(sanitize_dut(&nda, &p.dut_format, &p.dut_name, &p.ports).is_err());
 
         let vcvs_cheat = ".subckt ota5t_dut vdd vss vinp vinn vout ibias\nE1 vout vss vinp vinn 1000\n.ends\n";
@@ -1540,9 +1536,10 @@ mod tests {
         let a = generate_perturbed_params(&p, "seed-xyz", true);
         let b = generate_perturbed_params(&p, "seed-xyz", true);
         let c = generate_perturbed_params(&p, "seed-abc", true);
-        assert_eq!(a.vthn, b.vthn);
-        assert_eq!(a.spice_model_card, b.spice_model_card);
-        assert_ne!(a.vthn, c.vthn);
+        assert_eq!(a.vdd, b.vdd);
+        assert_eq!(a.corner, b.corner);
+        assert_eq!(a.summary, b.summary);
+        assert_ne!(a.summary, c.summary);
     }
 
     #[test]

@@ -2342,9 +2342,6 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 let task_path = work_dir.join("TASK.md");
                 fs::write(&task_path, task_md)
                     .map_err(|e| OicError::General(format!("write TASK.md: {e}")))?;
-                if prob.dut_format == "spice" && !prob.pdk_family.eq_ignore_ascii_case("sky130") {
-                    let _ = fs::write(work_dir.join("model_card.sp"), &params.spice_model_card);
-                }
                 let active = ramanujan::ActiveRamanujanExam {
                     exam_id: exam.id.clone(),
                     problem: prob.clone(),
