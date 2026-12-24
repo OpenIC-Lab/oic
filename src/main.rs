@@ -26,8 +26,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{CommandFactory, Parser};
 
 use crate::cli::{
-    AgentCommands, Cli, Commands, ContextCommands, DesignCommands, LegalCommands, OutputFormat,
-    PaperCommands, PingArgs, PlanCommands, RamanujanCommands, ReportCommands, RunCommands,
+    AgentCommands, BenchCommands, Cli, Commands, ContextCommands, DesignCommands, LegalCommands,
+    OutputFormat, PaperCommands, PingArgs, PlanCommands, ReportCommands, RunCommands,
     SchematicCommands, ShareCommands, TeamCommands,
 };
 use crate::client::ApiClient;
@@ -2233,12 +2233,63 @@ fn execute(cli: Cli) -> Result<(), OicError> {
             }
         },
 
-        Commands::Ramanujan { action } => match action {
-            RamanujanCommands::Ls { track } => {
+        Commands::Bench { action } => match action {
+            BenchCommands::Suites { mode } => {
+                let cat = api.get_ramanujan_catalog()?;
+                let filtered: Vec<_> = cat
+                    .suites
+                    .into_iter()
+                    .filter(|s| {
+                        mode.as_deref()
+                            .map(|m| s.hosting_mode.eq_ignore_ascii_case(m))
+                            .unwrap_or(true)
+                    })
+                    .collect();
+                if cli.format == OutputFormat::Json {
+                    print_json(&filtered)?;
+                } else if cli.quiet {
+                    for s in filtered {
+                        println!("{}", s.slug);
+                    }
+                } else {
+                    let rows: Vec<Vec<String>> = filtered
+                        .into_iter()
+                        .map(|s| {
+                            vec![
+                                s.slug,
+                                s.hosting_mode.to_uppercase(),
+                                s.name,
+                                s.paradigm,
+                                if s.task_count > 0 { s.task_count.to_string() } else { "-".to_string() },
+                                s.license,
+                                s.organization,
+                            ]
+                        })
+                        .collect();
+                    print_table(
+                        &["SUITE", "MODE", "NAME", "PARADIGM", "TASKS", "LICENSE", "ORG"],
+                        &rows,
+                    );
+                }
+            }
+            BenchCommands::Ls { suite, track } => {
                 let cat = api.get_ramanujan_catalog()?;
                 let filtered: Vec<_> = cat
                     .problems
                     .into_iter()
+                    .filter(|p| {
+                        suite
+                            .as_deref()
+                            .map(|s| {
+                                let eff = if p.suite_slug.is_empty() {
+                                    if p.id.starts_with("RMJ-PORT-") { "analog-port" } else { "ramanujan" }
+                                } else {
+                                    p.suite_slug.as_str()
+                                };
+                                eff.eq_ignore_ascii_case(s)
+                            })
+                            .unwrap_or(true)
+                    })
                     .filter(|p| {
                         track
                             .as_deref()
@@ -2256,32 +2307,35 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     let rows: Vec<Vec<String>> = filtered
                         .into_iter()
                         .map(|p| {
+                            let s = if p.suite_slug.is_empty() { "ramanujan".to_string() } else { p.suite_slug };
                             vec![
                                 p.id,
+                                s,
                                 p.track,
                                 p.level,
                                 p.title,
                                 p.pdk,
-                                p.docker_image,
                             ]
                         })
                         .collect();
                     print_table(
-                        &["PROBLEM ID", "TRACK", "LVL", "TITLE", "PDK", "DOCKER IMAGE"],
+                        &["PROBLEM ID", "SUITE", "TRACK", "LVL", "TITLE", "PDK"],
                         &rows,
                     );
                 }
             }
-            RamanujanCommands::Inspect { problem_id } => {
+            BenchCommands::Inspect { problem_id } => {
                 let cat = api.get_ramanujan_catalog()?;
                 let prob = cat
                     .problems
                     .into_iter()
                     .find(|p| p.id.eq_ignore_ascii_case(problem_id.trim()))
-                    .ok_or_else(|| OicError::General(format!("unknown Ramanujan problem: {problem_id}")))?;
+                    .ok_or_else(|| OicError::General(format!("unknown OpenIC Bench problem: {problem_id}")))?;
                 if cli.format == OutputFormat::Json {
                     print_json(&prob)?;
                 } else {
+                    let suite = if prob.suite_slug.is_empty() { "ramanujan" } else { prob.suite_slug.as_str() };
+                    println!("Suite:    {}", suite);
                     println!("Problem:  {} — {} ({} · {})", prob.id, prob.title, prob.track, prob.level);
                     println!("PDK:      {}", prob.pdk);
                     println!("Docker:   {}", prob.docker_image);
@@ -2302,7 +2356,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     print_table(&["ID", "METRIC", "TARGET"], &rows);
                 }
             }
-            RamanujanCommands::Start {
+            BenchCommands::Start {
                 problem_id,
                 tier,
                 perturbed,
@@ -2373,7 +2427,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     println!("{}", exam.id);
                 }
             }
-            RamanujanCommands::Check { dut } => {
+            BenchCommands::Check { dut } => {
                 let cwd = std::env::current_dir()
                     .map_err(|e| OicError::General(format!("read cwd: {e}")))?;
                 let (_, active) = ramanujan::load_active_exam(&cwd)?;
@@ -2401,7 +2455,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     );
                 }
             }
-            RamanujanCommands::Audit => {
+            BenchCommands::Audit => {
                 let cwd = std::env::current_dir()
                     .map_err(|e| OicError::General(format!("read cwd: {e}")))?;
                 let (_, active) = ramanujan::load_active_exam(&cwd)?;
@@ -2424,7 +2478,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     println!("Tools Used:   {}", if audit.tool_calls.is_empty() { "-".into() } else { audit.tool_calls.join(", ") });
                 }
             }
-            RamanujanCommands::Submit {
+            BenchCommands::Submit {
                 dut,
                 infeasible,
                 engine: eng_override,
@@ -2551,16 +2605,19 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     println!("Score:           {:.2} / 100 (miss={:.2}% · compliance={:.1}%)", final_exam.score, final_exam.miss_distance_pct, final_exam.compliance_pct);
                     println!("Model / Harness: {} ({})", final_exam.detected_model, final_exam.harness);
                     println!("Attestation:     docker_verified={} · session_audit={}", final_exam.docker_verified, final_exam.audit_verdict);
-                    println!("Leaderboard:     {}/ramanujan", host.trim_end_matches('/'));
+                    let suite_url = if final_exam.suite_slug.is_empty() { "ramanujan" } else { final_exam.suite_slug.as_str() };
+                    println!("Leaderboard:     {}/bench/{}", host.trim_end_matches('/'), suite_url);
                 }
             }
-            RamanujanCommands::Leaderboard {
+            BenchCommands::Leaderboard {
+                suite,
                 track,
                 tier,
                 perturbed,
                 verified,
             } => {
                 let lb = api.get_ramanujan_leaderboard(
+                    suite.as_deref(),
                     track.as_deref(),
                     tier.as_deref(),
                     perturbed,
@@ -2592,7 +2649,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     );
                 }
             }
-            RamanujanCommands::Replay { exam_id } => {
+            BenchCommands::Replay { exam_id } => {
                 let exam = api.get_ramanujan_exam(&exam_id)?;
                 if exam.dut_source.trim().is_empty() {
                     return Err(OicError::General("exam does not include public DUT source for replay".into()));
@@ -2622,6 +2679,73 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         "Replay {} ({}): recorded={} (score={:.1}) vs replay_pass={} (score={:.1})",
                         exam.id, exam.problem_id, exam.status, exam.score, ver.pass_at_1, ver.score
                     );
+                }
+            }
+            BenchCommands::ManifestInit {
+                slug,
+                name,
+                mode,
+                out,
+                force,
+            } => {
+                if out.exists() && !force {
+                    return Err(OicError::General(format!(
+                        "{} already exists (pass --force to overwrite)",
+                        out.display()
+                    )));
+                }
+                let norm_slug = slug
+                    .trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                    .collect::<String>()
+                    .trim_matches('-')
+                    .to_string();
+                if norm_slug.is_empty() {
+                    return Err(OicError::General("suite slug must contain [a-z0-9-]".into()));
+                }
+                let is_hosted = mode.eq_ignore_ascii_case("hosted");
+                let template = serde_json::json!({
+                    "schemaVersion": "openic-bench/v1",
+                    "slug": norm_slug,
+                    "hostingMode": if is_hosted { "hosted" } else { "external" },
+                    "name": name.trim(),
+                    "nameZh": name.trim(),
+                    "tagline": "Concise one-line description of your IC benchmark",
+                    "taglineZh": "一句话描述您的芯片评测基准定位",
+                    "category": "analog-mixed",
+                    "paradigm": if is_hosted { "Standardized Docker Grader" } else { "External Open Benchmark" },
+                    "paradigmZh": if is_hosted { "标准化 Docker 判卷" } else { "外部开源基准收录" },
+                    "accentStyle": "ion",
+                    "organization": "Your-Lab-or-Org",
+                    "license": "Apache-2.0",
+                    "edition": "2026Q1-v1",
+                    "pdkFamilies": ["SKY130A BSIM4"],
+                    "tracks": ["analog"],
+                    "evaluationProtocol": if is_hosted { "closed-book-one-shot" } else { "external-runner" },
+                    "dockerImages": if is_hosted { serde_json::json!(["ghcr.io/openic-lab/analog:0.2.0"]) } else { serde_json::json!([]) },
+                    "repoUrl": "https://github.com/your-org/your-ic-bench",
+                    "paperUrl": "",
+                    "homepageUrl": if is_hosted { format!("/bench/{}", norm_slug) } else { "https://github.com/your-org/your-ic-bench".to_string() },
+                    "highlights": [
+                        "Reproducible open-source PDK testbenches with clear signoff thresholds"
+                    ]
+                });
+                let rendered = serde_json::to_string_pretty(&template)
+                    .map_err(|e| OicError::General(format!("serialize manifest: {e}")))?
+                    + "\n";
+                if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| OicError::General(format!("mkdir {}: {e}", parent.display())))?;
+                }
+                fs::write(&out, rendered)
+                    .map_err(|e| OicError::General(format!("write {}: {e}", out.display())))?;
+                if cli.format == OutputFormat::Json {
+                    print_json(&serde_json::json!({ "written": out.display().to_string(), "manifest": template }))?;
+                } else {
+                    println!("Scaffolded OpenIC Bench manifest: {}", out.display());
+                    println!("Submit your {} benchmark at https://openic.tech/bench", mode);
                 }
             }
         },

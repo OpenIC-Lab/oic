@@ -1418,6 +1418,7 @@ mod tests {
     fn sample_problem() -> RamanujanProblem {
         RamanujanProblem {
             id: "RMJ-ANA-001".into(),
+            suite_slug: "ramanujan".into(),
             track: "analog".into(),
             level: "L1".into(),
             task_mode: "synthesis".into(),

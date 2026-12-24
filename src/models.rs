@@ -823,8 +823,45 @@ pub struct RamanujanSimConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BenchSuite {
+    #[serde(default)]
+    pub schema_version: String,
+    pub slug: String,
+    #[serde(default)]
+    pub hosting_mode: String,
+    pub name: String,
+    #[serde(default)]
+    pub name_zh: String,
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub paradigm: String,
+    #[serde(default)]
+    pub organization: String,
+    #[serde(default)]
+    pub is_first_party: bool,
+    #[serde(default)]
+    pub edition: String,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub pdk_families: Vec<String>,
+    #[serde(default)]
+    pub tracks: Vec<String>,
+    #[serde(default)]
+    pub task_count: usize,
+    #[serde(default)]
+    pub repo_url: String,
+    #[serde(default)]
+    pub homepage_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RamanujanProblem {
     pub id: String,
+    #[serde(default)]
+    pub suite_slug: String,
     pub track: String,
     pub level: String,
     #[serde(default)]
@@ -902,6 +939,8 @@ pub struct RamanujanCatalog {
     #[serde(default)]
     pub tiers: Vec<RamanujanTierSpec>,
     #[serde(default)]
+    pub suites: Vec<BenchSuite>,
+    #[serde(default)]
     pub pdk_guides: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub problems: Vec<RamanujanProblem>,
@@ -965,6 +1004,8 @@ pub struct RamanujanMetricResult {
 #[serde(rename_all = "camelCase")]
 pub struct RamanujanExamRecord {
     pub id: String,
+    #[serde(default)]
+    pub suite_slug: String,
     pub problem_id: String,
     #[serde(default)]
     pub track: String,
@@ -1076,6 +1117,8 @@ pub struct RamanujanLeaderboardEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RamanujanLeaderboardResponse {
+    #[serde(default)]
+    pub suite: String,
     #[serde(default)]
     pub track: String,
     #[serde(default)]

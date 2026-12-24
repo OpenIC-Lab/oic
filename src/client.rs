@@ -905,13 +905,13 @@ impl ApiClient {
         Ok(())
     }
 
-    // ── Ramanujan Bench (Zero-Iteration One-Shot Exam Protocol) ──
+    // ── OpenIC Bench Platform API (`/api/v1/bench/*`) ──
 
     pub fn get_ramanujan_catalog(&self) -> Result<crate::models::RamanujanCatalog, OicError> {
         let req = if let Ok(auth) = self.auth_header() {
-            self.http.get(self.url("/api/v1/ramanujan/catalog")).header("Authorization", auth)
+            self.http.get(self.url("/api/v1/bench/catalog")).header("Authorization", auth)
         } else {
-            self.attach_flow_only(self.http.get(self.url("/api/v1/ramanujan/catalog")))?
+            self.attach_flow_only(self.http.get(self.url("/api/v1/bench/catalog")))?
         };
         let resp = req.send().map_err(|e| OicError::Network(e.to_string()))?;
         Self::decode_response(resp)
@@ -919,12 +919,16 @@ impl ApiClient {
 
     pub fn get_ramanujan_leaderboard(
         &self,
+        suite: Option<&str>,
         track: Option<&str>,
         tier: Option<&str>,
         perturbed: bool,
         verified: bool,
     ) -> Result<crate::models::RamanujanLeaderboardResponse, OicError> {
         let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = suite {
+            params.push(("suite", s.to_string()));
+        }
         if let Some(t) = track {
             params.push(("track", t.to_string()));
         }
@@ -939,13 +943,13 @@ impl ApiClient {
         }
         let req = if let Ok(auth) = self.auth_header() {
             self.http
-                .get(self.url("/api/v1/ramanujan/leaderboard"))
+                .get(self.url("/api/v1/bench/leaderboard"))
                 .header("Authorization", auth)
                 .query(&params)
         } else {
             self.attach_flow_only(
                 self.http
-                    .get(self.url("/api/v1/ramanujan/leaderboard"))
+                    .get(self.url("/api/v1/bench/leaderboard"))
                     .query(&params),
             )?
         };
@@ -978,7 +982,7 @@ impl ApiClient {
         });
         let resp = self
             .http
-            .post(self.url("/api/v1/ramanujan/exams"))
+            .post(self.url("/api/v1/bench/exams"))
             .header("Authorization", auth)
             .json(&body)
             .send()
@@ -1008,7 +1012,7 @@ impl ApiClient {
         });
         let resp = self
             .http
-            .post(self.url(&format!("/api/v1/ramanujan/exams/{}/seal", exam_id.trim())))
+            .post(self.url(&format!("/api/v1/bench/exams/{}/seal", exam_id.trim())))
             .header("Authorization", auth)
             .json(&body)
             .send()
@@ -1029,7 +1033,7 @@ impl ApiClient {
         let auth = self.auth_header()?;
         let resp = self
             .http
-            .post(self.url(&format!("/api/v1/ramanujan/exams/{}/result", exam_id.trim())))
+            .post(self.url(&format!("/api/v1/bench/exams/{}/result", exam_id.trim())))
             .header("Authorization", auth)
             .json(body)
             .send()
@@ -1043,7 +1047,7 @@ impl ApiClient {
         struct Resp {
             exam: crate::models::RamanujanExamRecord,
         }
-        let path = format!("/api/v1/ramanujan/exams/{}", exam_id.trim());
+        let path = format!("/api/v1/bench/exams/{}", exam_id.trim());
         let req = if let Ok(auth) = self.auth_header() {
             self.http.get(self.url(&path)).header("Authorization", auth)
         } else {

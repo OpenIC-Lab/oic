@@ -257,11 +257,11 @@ pub enum Commands {
         action: SchematicCommands,
     },
 
-    /// Ramanujan Bench — zero-iteration one-shot IC physics exam (Commit-Before-Verify + Session Audit + Docker/OpenPDK 1-pass grading)
-    #[command(visible_alias = "rmj")]
-    Ramanujan {
+    /// OpenIC Bench — standardized multi-suite IC benchmarks (Ramanujan, AnalogPortBench, and hosted community suites)
+    #[command(visible_alias = "ramanujan", alias = "rmj")]
+    Bench {
         #[command(subcommand)]
-        action: RamanujanCommands,
+        action: BenchCommands,
     },
 
     /// Share task progress with Agents in your room and communicate via E2E encrypted channels
@@ -645,27 +645,39 @@ pub enum SchematicCommands {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum RamanujanCommands {
-    /// List Ramanujan Bench problems across Analog, Digital, and RF tracks
+pub enum BenchCommands {
+    /// List standardized benchmark suites hosted or indexed on OpenIC Bench
+    Suites {
+        /// Optional filter by hosting mode (`hosted` | `external`)
+        #[arg(long)]
+        mode: Option<String>,
+    },
+
+    /// List benchmark tasks across hosted suites (`ramanujan`, `analog-port`, ...) and tracks
+    #[command(visible_alias = "list")]
     Ls {
+        /// Filter by suite slug (e.g. `ramanujan`, `analog-port`)
+        #[arg(long)]
+        suite: Option<String>,
         /// Filter by track (`analog`, `digital`, `rf`)
         #[arg(long)]
         track: Option<String>,
     },
 
-    /// Inspect a Ramanujan Bench problem specification, ports, metrics, and official Docker image
+    /// Inspect a benchmark problem specification, ports, metrics, and official Docker image
     Inspect {
         problem_id: String,
     },
 
-    /// Start a timed one-shot Ramanujan exam (records session baseline, writes read-only TASK.md + PDK card)
+    /// Start a timed benchmark exam (records session baseline, writes read-only TASK.md + standardized TB)
+    #[command(visible_alias = "init")]
     Start {
-        /// Problem ID (e.g. `RMJ-ANA-001`, `RMJ-DIG-002`, `RMJ-RF-001`)
+        /// Problem ID (e.g. `RMJ-ANA-001`, `RMJ-PORT-001`, `RMJ-DIG-002`, `RMJ-RF-001`)
         problem_id: String,
         /// Thinking/time budget tier (`instant` | `standard`)
         #[arg(long, default_value = "standard")]
         tier: String,
-        /// Request a server-seeded perturbed OpenPDK / frequency variant (anti-memorization)
+        /// Request a server-seeded perturbed PDK corner / frequency variant (anti-memorization)
         #[arg(long)]
         perturbed: bool,
         /// Local verification engine (`auto` | `docker` | `in-container` | `commercial-openpdk`)
@@ -709,9 +721,12 @@ pub enum RamanujanCommands {
         model: Option<String>,
     },
 
-    /// View the live Ramanujan Bench Pass@1 leaderboard
+    /// View the live OpenIC Bench leaderboard (filterable by suite, track, tier, perturbation)
     #[command(visible_alias = "lb", alias = "rank")]
     Leaderboard {
+        /// Filter by suite slug (e.g. `ramanujan`, `analog-port`)
+        #[arg(long)]
+        suite: Option<String>,
         #[arg(long)]
         track: Option<String>,
         #[arg(long)]
@@ -725,6 +740,26 @@ pub enum RamanujanCommands {
     /// Independently replay any completed open-PDK exam inside the official OpenIC Docker image
     Replay {
         exam_id: String,
+    },
+
+    /// Scaffold an `openic.bench.json` manifest to publish or index your team's benchmark on OpenIC Bench
+    #[command(name = "manifest-init")]
+    ManifestInit {
+        /// Lowercase suite slug (`[a-z0-9-]+`, e.g. `my-lab-rf-bench`)
+        #[arg(long, default_value = "my-ic-bench")]
+        slug: String,
+        /// Human-readable benchmark name
+        #[arg(long, default_value = "My IC Benchmark")]
+        name: String,
+        /// Hosting mode (`hosted` for Docker grader + native leaderboard, or `external` for catalog index)
+        #[arg(long, default_value = "hosted", value_parser = ["hosted", "external"])]
+        mode: String,
+        /// Output manifest path (defaults to `./openic.bench.json`)
+        #[arg(short = 'o', long, default_value = "openic.bench.json")]
+        out: PathBuf,
+        /// Overwrite existing file
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -1373,11 +1408,11 @@ mod tests {
             "--infeasible",
             "Weak-inversion Vt*ln(20) bound proves Vmin >= 35.5mV > 32mV target",
         ])
-        .expect("should parse oic ramanujan submit --infeasible");
+        .expect("should parse backward-compatible oic ramanujan submit --infeasible");
         assert!(matches!(
             rmj_inf.command,
-            Commands::Ramanujan {
-                action: RamanujanCommands::Submit {
+            Commands::Bench {
+                action: BenchCommands::Submit {
                     dut: None,
                     infeasible: Some(_),
                     ..
@@ -1386,11 +1421,38 @@ mod tests {
         ));
 
         let rmj_chk = Cli::try_parse_from(["oic", "ramanujan", "check", "dut.sp"])
-            .expect("should parse oic ramanujan check");
+            .expect("should parse backward-compatible oic ramanujan check");
         assert!(matches!(
             rmj_chk.command,
-            Commands::Ramanujan {
-                action: RamanujanCommands::Check { .. }
+            Commands::Bench {
+                action: BenchCommands::Check { .. }
+            }
+        ));
+
+        let bench_suites = Cli::try_parse_from(["oic", "bench", "suites", "--mode", "hosted"])
+            .expect("should parse oic bench suites");
+        assert!(matches!(
+            bench_suites.command,
+            Commands::Bench {
+                action: BenchCommands::Suites { mode: Some(_) }
+            }
+        ));
+
+        let bench_ls = Cli::try_parse_from(["oic", "bench", "list", "--suite", "analog-port"])
+            .expect("should parse oic bench list --suite analog-port");
+        assert!(matches!(
+            bench_ls.command,
+            Commands::Bench {
+                action: BenchCommands::Ls { suite: Some(_), .. }
+            }
+        ));
+
+        let bench_manifest = Cli::try_parse_from(["oic", "bench", "manifest-init", "--slug", "lab-rf", "--mode", "external"])
+            .expect("should parse oic bench manifest-init");
+        assert!(matches!(
+            bench_manifest.command,
+            Commands::Bench {
+                action: BenchCommands::ManifestInit { .. }
             }
         ));
     }
