@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: false
+      skip_npm:
+        description: "Skip publishing @openic/oic packages to npm (still runs npm packaging dry-run)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -167,6 +172,9 @@ jobs:
     name: Publish GitHub Release
     needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -223,16 +231,25 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |
-            ### Quick Install (Latest Release)
+            ### Quick Install & Update (Latest Release)
 
-            **Linux (`glibc >= 2.17` / `musl` static, `x86_64` & `arm64`) / macOS (`x86_64` & `Apple Silicon arm64`)**
+            **npm (macOS / Linux / Windows, recommended)**
             ```bash
-            curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
+            npm i -g @openic/oic@latest
+            # China mirror (npmmirror):
+            npm i -g @openic/oic@latest --registry=https://registry.npmmirror.com
             ```
 
-            **Windows PowerShell (`x86_64` & `ARM64`, static MSVC CRT)**
+            **Without npm — Auto npm CDN (`npmmirror` → `jsDelivr` → GitHub) on Linux / macOS**
+            ```bash
+            curl -fsSL https://openic.tech/oic/install.sh | sh
+            # Or via jsDelivr npm CDN:
+            # curl -fsSL https://cdn.jsdelivr.net/npm/@openic/oic@latest/scripts/install.sh | sh
+            ```
+
+            **Without npm — Windows PowerShell (`x86_64` & `ARM64`)**
             ```powershell
-            irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
+            irm https://openic.tech/oic/install.ps1 | iex
             ```
           files: |
             artifacts/oic-linux-x86_64-gnu
@@ -246,3 +263,114 @@ jobs:
             artifacts/SHA256SUMS
             scripts/install.sh
             scripts/install.ps1
+
+  publish-npm:
+    name: Publish npm (@openic/oic)
+    needs: [release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          name: oic-release-bundle
+          path: bundle
+      - name: Resolve npm publish metadata
+        id: npm_meta
+        env:
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.release.outputs.prerelease }}
+          SKIP_NPM: ${{ inputs.skip_npm }}
+        run: |
+          if [[ -f "bundle/artifacts/oic-linux-x86_64-gnu" ]]; then
+            ARTIFACTS_DIR="bundle/artifacts"
+          elif [[ -f "bundle/oic-linux-x86_64-gnu" ]]; then
+            ARTIFACTS_DIR="bundle"
+          else
+            echo "::error::Could not find oic-linux-x86_64-gnu inside downloaded bundle" >&2
+            find bundle -maxdepth 3 >&2
+            exit 1
+          fi
+          echo "artifacts_dir=${ARTIFACTS_DIR}" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "${RELEASE_TAG}" ]]; then
+            VERSION="${RELEASE_TAG#v}"
+            if [[ "${SKIP_NPM}" == "true" ]]; then
+              SHOULD_PUBLISH="false"
+            else
+              SHOULD_PUBLISH="true"
+            fi
+          else
+            VERSION="$(node -e "import('./scripts/prepare-npm-packages.mjs').then(m => console.log(m.readCargoVersion()))")"
+            SHOULD_PUBLISH="false"
+          fi
+
+          if [[ "${IS_PRERELEASE}" == "true" || "${VERSION}" == *-* ]]; then
+            DIST_TAG="next"
+          else
+            DIST_TAG="latest"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+      - name: Run npm packaging unit tests
+        run: node --test scripts/npm-packages.test.mjs
+      - name: Generate @openic/oic and 8 platform binary packages
+        run: |
+          node scripts/prepare-npm-packages.mjs \
+            --version "${{ steps.npm_meta.outputs.version }}" \
+            --artifacts "${{ steps.npm_meta.outputs.artifacts_dir }}" \
+            --out npm-dist \
+            --scope "@openic" \
+            --repo "${{ github.repository }}" \
+            --check-cargo
+      - name: Smoke test @openic/oic launcher on Linux x64
+        run: |
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          mkdir -p "${SMOKE_DIR}/node_modules/@openic"
+          cp -R npm-dist/packages/oic "${SMOKE_DIR}/node_modules/@openic/oic"
+          cp -R npm-dist/packages/oic-linux-x64-gnu "${SMOKE_DIR}/node_modules/@openic/oic-linux-x64-gnu"
+          OUT="$(node "${SMOKE_DIR}/node_modules/@openic/oic/bin/oic.js" --version)"
+          echo "npm launcher --version output: ${OUT}"
+          CARGO_VER="$(node -e "import('./scripts/prepare-npm-packages.mjs').then(m => console.log(m.readCargoVersion()))")"
+          EXPECTED="oic ${CARGO_VER}"
+          if [[ "${OUT}" != "${EXPECTED}" ]]; then
+            echo "::error::Expected '${EXPECTED}', got '${OUT}'" >&2
+            exit 1
+          fi
+      - name: Dry-run npm publish validation
+        if: steps.npm_meta.outputs.should_publish != 'true'
+        env:
+          NODE_AUTH_TOKEN: "dry-run-placeholder"
+        run: |
+          node scripts/publish-npm-packages.mjs \
+            --manifest npm-dist/publish-order.json \
+            --tag "${{ steps.npm_meta.outputs.dist_tag }}" \
+            --dry-run
+      - name: Publish @openic/oic packages to npm and sync npmmirror
+        if: steps.npm_meta.outputs.should_publish == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          IS_PRIVATE_REPO: ${{ github.event.repository.private }}
+        run: |
+          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
+            echo "::error::Missing NPM_TOKEN secret. Configure it under Settings -> Secrets and variables -> Actions -> NPM_TOKEN." >&2
+            exit 1
+          fi
+          EXTRA_ARGS=()
+          if [[ "${IS_PRIVATE_REPO}" != "true" ]]; then
+            EXTRA_ARGS+=(--provenance)
+          fi
+          node scripts/publish-npm-packages.mjs \
+            --manifest npm-dist/publish-order.json \
+            --tag "${{ steps.npm_meta.outputs.dist_tag }}" \
+            --sync-mirror \
+            "${EXTRA_ARGS[@]}"

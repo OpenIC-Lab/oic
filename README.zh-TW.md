@@ -22,21 +22,35 @@
 
 ## 安裝與跨平台編譯
 
-### 1. 一鍵安裝預編譯執行檔
+### 1. 透過 npm 安裝 / 更新（推薦，支援各平台與鏡像加速）
 
 ```bash
-# Linux (自動辨識 glibc / musl 與 x86_64 / arm64) & macOS（直接拉取最新 Release）
-curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
+# 官方 npm registry（透過 optionalDependencies 自動選擇原生執行檔）
+npm i -g @openic/oic@latest
+
+# 中國大陸鏡像加速（npmmirror）
+npm i -g @openic/oic@latest --registry=https://registry.npmmirror.com
+```
+
+### 2. 無 npm 環境一鍵安裝 / 更新（自動走 npm CDN 通道，免 Node.js 與 GitHub）
+
+```bash
+# Linux (自動辨識 glibc / musl 與 x86_64 / arm64) & macOS
+# 自動依序走 npmmirror CDN → jsDelivr npm CDN → GitHub Releases：
+curl -fsSL https://openic.tech/oic/install.sh | sh
+
+# 亦可直接透過 jsDelivr npm CDN 取得腳本（支援 OIC_DOWNLOAD_SOURCE=npmmirror|jsdelivr|github）
+curl -fsSL https://cdn.jsdelivr.net/npm/@openic/oic@latest/scripts/install.sh | sh
 ```
 
 ```powershell
-# Windows PowerShell (x86_64 / ARM64，直接拉取最新 Release)
-irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
+# Windows PowerShell (x86_64 / ARM64；npmmirror CDN → jsDelivr npm CDN → GitHub Releases)
+irm https://openic.tech/oic/install.ps1 | iex
 ```
 
-> 亦可直接前往 [GitHub Releases 最新版頁面](https://github.com/OpenIC-Lab/oic/releases/latest) 手動下載對應平台的預編譯執行檔與 `SHA256SUMS` 校驗檔。
+> 已安裝 `oic` 可直接執行 `oic update`（內建 `npmmirror` / `jsDelivr` npm CDN 多通道校驗更新），亦可前往 [GitHub Releases 最新版頁面](https://github.com/OpenIC-Lab/oic/releases/latest) 手動下載。
 
-### 2. 使用儲存庫編譯腳本從原始碼建置
+### 3. 使用儲存庫編譯腳本從原始碼建置
 
 儲存庫於 [`scripts/`](./scripts) 與 [`Makefile`](./Makefile) 提供完整的本機與 8 目標交叉編譯腳本（產物與 `SHA256SUMS` 校驗清單自動輸出至 `dist/`）：
 
@@ -65,7 +79,7 @@ make cross
 | **macOS** | Apple Darwin | `x86_64` / `arm64` | `x86_64-apple-darwin` / `aarch64-apple-darwin` | `oic-darwin-{arch}` |
 | **Windows** | 靜態 MSVC CRT | `x86_64` / `arm64` | `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc` | `oic-windows-{arch}.exe` |
 
-> 儲存庫已配置 GitHub Actions 自動發版工作流 [`.github/workflows/release.yml`](./.github/workflows/release.yml)（備份範本同步保留於 [`deploy/github-actions-release.yml`](./deploy/github-actions-release.yml)）：推送 `v*` 標籤（如 `git tag v0.1.0 && git push origin v0.1.0`）或於 Actions 頁面手動觸發 `workflow_dispatch`，即可自動平行建置並發佈全部 8 個目標執行檔與 `SHA256SUMS`。
+> 儲存庫已配置 GitHub Actions 自動發版工作流 [`.github/workflows/release.yml`](./.github/workflows/release.yml)（備份範本同步保留於 [`deploy/github-actions-release.yml`](./deploy/github-actions-release.yml)）：推送 `v*` 標籤（如 `git tag v0.1.17 && git push origin v0.1.17`）或於 Actions 頁面手動觸發 `workflow_dispatch`，即可平行建置全部 8 個目標執行檔、發佈 GitHub Release 與 `SHA256SUMS`，並自動發佈 `@openic/oic` 與 8 個平台子套件至 npm（需設定 `NPM_TOKEN` Secret）且觸發 `npmmirror` 同步。
 
 ---
 

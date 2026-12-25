@@ -398,9 +398,13 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 println!("Client:  oic {}", env!("CARGO_PKG_VERSION"));
                 if let Some(ref rv) = remote_ver {
                     let note = if updater::is_newer_version(&rv.latest, env!("CARGO_PKG_VERSION")) {
-                        " (update available -> run `oic update`)"
+                        if let Some((pm, pkg)) = updater::detect_npm_install() {
+                            format!(" (update available -> run `{}`)", pm.upgrade_command(&pkg, "latest"))
+                        } else {
+                            " (update available -> run `oic update`)".to_string()
+                        }
                     } else {
-                        " (up to date)"
+                        " (up to date)".to_string()
                     };
                     println!("Latest:  oic {}{}", rv.latest, note);
                 }

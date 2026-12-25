@@ -22,21 +22,35 @@
 
 ## Installation & Cross-Platform Build Scripts
 
-### 1. One-Line Binary Install
+### 1. Install or Update via npm (Recommended, All Platforms)
 
 ```bash
-# Linux (auto-detects glibc vs musl & x86_64 vs arm64) & macOS (from Latest Release)
-curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
+# Official npm registry (auto-selects native binary via optionalDependencies)
+npm i -g @openic/oic@latest
+
+# China mainland mirror (npmmirror)
+npm i -g @openic/oic@latest --registry=https://registry.npmmirror.com
+```
+
+### 2. Zero-npm One-Line Install / Update (via npm CDN Channels, No Node.js or GitHub Required)
+
+```bash
+# Linux (auto-detects glibc vs musl & x86_64 vs arm64) & macOS
+# Automatically downloads via npmmirror CDN -> jsDelivr npm CDN -> GitHub Releases:
+curl -fsSL https://openic.tech/oic/install.sh | sh
+
+# Alternate jsDelivr npm CDN script URL (override channel with OIC_DOWNLOAD_SOURCE=npmmirror|jsdelivr|github):
+curl -fsSL https://cdn.jsdelivr.net/npm/@openic/oic@latest/scripts/install.sh | sh
 ```
 
 ```powershell
-# Windows PowerShell (x86_64 / ARM64, from Latest Release)
-irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
+# Windows PowerShell (x86_64 / ARM64; npmmirror CDN -> jsDelivr npm CDN -> GitHub Releases)
+irm https://openic.tech/oic/install.ps1 | iex
 ```
 
-> Or download prebuilt binaries and `SHA256SUMS` directly from the [Latest GitHub Release](https://github.com/OpenIC-Lab/oic/releases/latest).
+> Already installed? Run `oic update` (supports `npmmirror` / `jsDelivr` npm CDN fallback automatically), or download binaries and `SHA256SUMS` from the [Latest GitHub Release](https://github.com/OpenIC-Lab/oic/releases/latest).
 
-### 2. Build from Source via Included Scripts
+### 3. Build from Source via Included Scripts
 
 Cross-compilation scripts in [`scripts/`](./scripts) and [`Makefile`](./Makefile) output release binaries and `SHA256SUMS` into `dist/`:
 
@@ -65,7 +79,7 @@ make cross
 | **macOS** | Apple Darwin | `x86_64` / `arm64` | `x86_64-apple-darwin` / `aarch64-apple-darwin` | `oic-darwin-{arch}` |
 | **Windows** | Static MSVC CRT | `x86_64` / `arm64` | `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc` | `oic-windows-{arch}.exe` |
 
-> Automated 8-target releases are configured in [`.github/workflows/release.yml`](./.github/workflows/release.yml) (mirrored in [`deploy/github-actions-release.yml`](./deploy/github-actions-release.yml)): pushing a `v*` tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or running `workflow_dispatch` automatically builds and publishes all 8 binaries plus `SHA256SUMS`.
+> Automated 8-target releases are configured in [`.github/workflows/release.yml`](./.github/workflows/release.yml) (mirrored in [`deploy/github-actions-release.yml`](./deploy/github-actions-release.yml)): pushing a `v*` tag (e.g. `git tag v0.1.17 && git push origin v0.1.17`) or running `workflow_dispatch` builds all 8 binaries, publishes the GitHub Release + `SHA256SUMS`, publishes `@openic/oic` + 8 platform packages to npm (using the `NPM_TOKEN` repository secret), and triggers `npmmirror` sync.
 
 ---
 

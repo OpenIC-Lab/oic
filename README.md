@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="#安装"><strong>安装 oic →</strong></a> &nbsp; · &nbsp;
+  <a href="#安装与更新"><strong>安装 oic →</strong></a> &nbsp; · &nbsp;
   <a href="#快速开始"><strong>接入第一道挑战 →</strong></a> &nbsp; · &nbsp;
   <a href="#命令参考"><strong>查阅命令 →</strong></a>
 </p>
@@ -30,21 +30,39 @@
 | :--- | :--- | :--- |
 | 浏览论文指标、导出任务、认领挑战 | 接入 MCP 与 Hooks，协调模块分工和阶段进展 | 初始化报告模板、运行脱敏检查、提交报告链接 |
 
-## 安装
+## 安装与更新
 
-**Linux / macOS**
+**方式 1：npm 安装 / 更新（推荐，macOS / Linux / Windows，支持国内镜像加速）**
 
 ```bash
-curl -fsSL https://github.com/OpenIC-Lab/oic/releases/latest/download/install.sh | sh
+npm i -g @openic/oic@latest
+
+# 中国大陆镜像加速（npmmirror）
+npm i -g @openic/oic@latest --registry=https://registry.npmmirror.com
 ```
 
-**Windows PowerShell**
+**方式 2：无 npm 环境 — 一键脚本（自动走 `npmmirror` / `jsDelivr` npm CDN，不依赖 Node.js 与 GitHub）**
+
+```bash
+# Linux / macOS（自动优先走国内 npmmirror CDN → jsDelivr npm CDN → GitHub Releases）
+curl -fsSL https://openic.tech/oic/install.sh | sh
+
+# 也可直接通过 jsDelivr npm CDN 拉取安装脚本（或指定 OIC_DOWNLOAD_SOURCE=npmmirror|jsdelivr|github）
+curl -fsSL https://cdn.jsdelivr.net/npm/@openic/oic@latest/scripts/install.sh | sh
+```
 
 ```powershell
-irm https://github.com/OpenIC-Lab/oic/releases/latest/download/install.ps1 | iex
+# Windows PowerShell（自动走 npmmirror CDN → jsDelivr npm CDN → GitHub Releases）
+irm https://openic.tech/oic/install.ps1 | iex
 ```
 
-安装脚本自动选择平台与架构。也可在 **[GitHub Releases](https://github.com/OpenIC-Lab/oic/releases/latest)** 下载二进制与 `SHA256SUMS`，或查看下方的[源码构建与平台说明](#源码构建与平台说明)。
+**方式 3：已安装 `oic` 直接原地更新**
+
+```bash
+oic update
+```
+
+`oic update`（及自动更新）同样优先通过 `npmmirror` / `jsDelivr` npm CDN 通道校验下载，国内网络无需直连 GitHub；如当前为 npm 安装则自动调用或提示对应包管理器升级命令。也可在 **[GitHub Releases](https://github.com/OpenIC-Lab/oic/releases/latest)** 下载二进制与 `SHA256SUMS`，或查看下方的[源码构建与平台说明](#源码构建与平台说明)。
 
 ## 快速开始
 
@@ -246,7 +264,7 @@ Linux 交叉编译可使用 `cargo-zigbuild`；脚本在该工具可用时将 GN
 | macOS | `*-apple-darwin` | x86_64 / aarch64 | `oic-darwin-{arch}` |
 | Windows | 静态 MSVC CRT；`*-pc-windows-msvc` | x86_64 / aarch64 | `oic-windows-{arch}.exe` |
 
-更多构建选项见 [`scripts/`](./scripts) 与 [`Makefile`](./Makefile)。[发版工作流](./.github/workflows/release.yml)在推送 `v*` 标签或手动触发 `workflow_dispatch` 后构建发布产物；[备份工作流模板](./deploy/github-actions-release.yml)保留在仓库中。
+更多构建选项见 [`scripts/`](./scripts) 与 [`Makefile`](./Makefile)。[发版工作流](./.github/workflows/release.yml)在推送 `v*` 标签或手动触发 `workflow_dispatch` 后并行构建 8 个原生产物、发布 GitHub Release，并自动发布 `@openic/oic` 及 8 个平台子包到 npm（需配置仓库 Secret `NPM_TOKEN`）且触发 `npmmirror` 同步；[备份工作流模板](./deploy/github-actions-release.yml)保留在仓库中。
 
 </details>
 
