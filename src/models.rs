@@ -964,6 +964,14 @@ pub struct RamanujanSessionAudit {
     #[serde(default)]
     pub sim_calls_detected: i32,
     #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub cached_tokens: i64,
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
     pub thinking_tokens: i64,
     #[serde(default)]
     pub elapsed_ms: i64,
@@ -1054,9 +1062,21 @@ pub struct RamanujanExamRecord {
     #[serde(default)]
     pub sim_calls_detected: i32,
     #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub cached_tokens: i64,
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
     pub thinking_tokens: i64,
     #[serde(default)]
+    pub est_cost_usd: f64,
+    #[serde(default)]
     pub elapsed_ms: i64,
+    #[serde(default)]
+    pub runner_kind: String,
     #[serde(default)]
     pub docker_verified: bool,
     #[serde(default)]
@@ -1103,7 +1123,13 @@ pub struct RamanujanLeaderboardEntry {
     #[serde(default)]
     pub avg_elapsed_ms: i64,
     #[serde(default)]
+    pub avg_input_tokens: i64,
+    #[serde(default)]
+    pub avg_output_tokens: i64,
+    #[serde(default)]
     pub avg_thinking_tokens: i64,
+    #[serde(default)]
+    pub avg_cost_usd: f64,
     #[serde(default)]
     pub avg_compliance_pct: f64,
     #[serde(default)]

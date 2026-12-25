@@ -491,6 +491,8 @@ pub fn sanitize_dut(
                 (r"(?im)^\s*\.(model|option|options|ic|nodeset)\b", "Custom .model/.options/.ic/.nodeset directives are forbidden in DUT"),
                 (r"(?im)^\s*\.(op|dc|ac|tran|sp|noise|pz|tf|sens|four|meas|measure|save|print|plot|wrdata|write)\b", "Analysis/measure commands must not appear in DUT"),
                 (r"(?im)^\s*[vefghbia][A-Za-z0-9_]*\s+\S+", "Ideal or behavioral sources (V/I/E/F/G/H/B/A) are forbidden inside transistor-level DUT"),
+                (r"(?im)^\s*[rcl][A-Za-z0-9_]*\b[^\n]*\b(noisy|noise)\s*=\s*0\b", "Disabling thermal noise (`noisy=0`/`noise=0`) inside DUT passives is forbidden"),
+                (r"(?im)^\s*r[A-Za-z0-9_]*\b[^\n]*\btc[12]\s*=", "Synthetic resistor temperature coefficients (`tc1`/`tc2`) are forbidden inside DUT; use SKY130 poly resistors"),
                 (r"(?im)\b(shell|system|exec|popen)\b", "Forbidden shell/system keyword in SPICE DUT"),
                 (r"(?im)^\s*\.end\s*$", "Do not emit top-level `.end`; emit only `.subckt ... .ends`"),
             ];
@@ -670,6 +672,10 @@ pub fn audit_jsonl_slice(
 ) -> RamanujanSessionAudit {
     let mut detected_model = String::new();
     let mut turn_count: i32 = 0;
+    let mut input_tokens: i64 = 0;
+    let mut cached_tokens: i64 = 0;
+    let mut cache_write_tokens: i64 = 0;
+    let mut output_tokens: i64 = 0;
     let mut thinking_tokens: i64 = 0;
     let mut sim_calls_detected: i32 = 0;
     let mut tools_seen = BTreeSet::new();
@@ -712,19 +718,72 @@ pub fn audit_jsonl_slice(
             }
         }
 
-        // 3. Extract thinking/reasoning token usage if emitted by harness
-        for tk in [
-            v.pointer("/message/usage/thinking_tokens"),
-            v.pointer("/message/usage/reasoning_tokens"),
-            v.pointer("/usage/output_tokens_details/reasoning_tokens"),
-            v.pointer("/usage/reasoning_tokens"),
-            v.pointer("/usage/thoughtsTokenCount"),
-            v.pointer("/usageMetadata/thoughtsTokenCount"),
-        ] {
-            if let Some(n) = tk.and_then(Value::as_i64) {
-                thinking_tokens += n.max(0);
-            }
-        }
+        // 3. Extract 4-dim token usage + thinking tokens across Claude Code / Codex / Gemini CLI / OpenCode
+        let line_cached = v
+            .pointer("/message/usage/cache_read_input_tokens")
+            .or_else(|| v.pointer("/usage/cache_read_input_tokens"))
+            .or_else(|| v.pointer("/usage/input_tokens_details/cached_tokens"))
+            .or_else(|| v.pointer("/usage/prompt_tokens_details/cached_tokens"))
+            .or_else(|| v.pointer("/usage/cachedContentTokenCount"))
+            .or_else(|| v.pointer("/usageMetadata/cachedContentTokenCount"))
+            .or_else(|| v.pointer("/tokens/cache/read"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let line_cache_write = v
+            .pointer("/message/usage/cache_creation_input_tokens")
+            .or_else(|| v.pointer("/usage/cache_creation_input_tokens"))
+            .or_else(|| v.pointer("/tokens/cache/write"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let is_anthropic_usage = v.pointer("/message/usage/cache_read_input_tokens").is_some()
+            || v.pointer("/message/usage/cache_creation_input_tokens").is_some()
+            || v.pointer("/usage/cache_read_input_tokens").is_some()
+            || v.pointer("/tokens/cache/read").is_some();
+        let line_in_raw = v
+            .pointer("/message/usage/input_tokens")
+            .or_else(|| v.pointer("/usage/input_tokens"))
+            .or_else(|| v.pointer("/usage/prompt_tokens"))
+            .or_else(|| v.pointer("/usage/promptTokenCount"))
+            .or_else(|| v.pointer("/usageMetadata/promptTokenCount"))
+            .or_else(|| v.pointer("/tokens/input"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let line_in = if is_anthropic_usage {
+            line_in_raw
+        } else {
+            (line_in_raw - line_cached).max(0)
+        };
+        let line_out = v
+            .pointer("/message/usage/output_tokens")
+            .or_else(|| v.pointer("/usage/output_tokens"))
+            .or_else(|| v.pointer("/usage/completion_tokens"))
+            .or_else(|| v.pointer("/usage/candidatesTokenCount"))
+            .or_else(|| v.pointer("/usageMetadata/candidatesTokenCount"))
+            .or_else(|| v.pointer("/tokens/output"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let line_think = v
+            .pointer("/message/usage/thinking_tokens")
+            .or_else(|| v.pointer("/message/usage/reasoning_tokens"))
+            .or_else(|| v.pointer("/usage/output_tokens_details/reasoning_tokens"))
+            .or_else(|| v.pointer("/usage/completion_tokens_details/reasoning_tokens"))
+            .or_else(|| v.pointer("/usage/reasoning_tokens"))
+            .or_else(|| v.pointer("/usage/thoughtsTokenCount"))
+            .or_else(|| v.pointer("/usageMetadata/thoughtsTokenCount"))
+            .or_else(|| v.pointer("/tokens/reasoning"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+
+        input_tokens += line_in;
+        cached_tokens += line_cached;
+        cache_write_tokens += line_cache_write;
+        output_tokens += line_out;
+        thinking_tokens += line_think;
 
         // 4. Inspect tool calls (Claude `tool_use`, Codex `function_call`, Antigravity/Gemini `functionCall`)
         let mut inspect_tool = |name: &str, args_val: &Value| {
@@ -787,6 +846,10 @@ pub fn audit_jsonl_slice(
         turn_count: effective_turns,
         tool_calls: tools_seen.into_iter().take(32).collect(),
         sim_calls_detected,
+        input_tokens,
+        cached_tokens,
+        cache_write_tokens,
+        output_tokens,
         thinking_tokens,
         elapsed_ms: elapsed_ms.max(0),
         session_digest: sha256_hex(incremental_text.as_bytes()),
@@ -813,6 +876,10 @@ pub fn audit_local_sessions_since(
             turn_count: 1,
             tool_calls: Vec::new(),
             sim_calls_detected: 0,
+            input_tokens: 0,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 0,
             thinking_tokens: 0,
             elapsed_ms,
             session_digest: String::new(),
@@ -857,6 +924,10 @@ pub fn audit_local_sessions_since(
             turn_count: 1,
             tool_calls: Vec::new(),
             sim_calls_detected: 0,
+            input_tokens: 0,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 0,
             thinking_tokens: 0,
             elapsed_ms,
             session_digest: String::new(),
@@ -1261,7 +1332,6 @@ pub fn run_local_single_pass_verification(
             ),
         }
     } else if engine == "docker" {
-        let env_info = inspect_docker_image_env(&problem.docker_image);
         let mount_work = format!("{}:/work:ro", tmp_dir.display());
         let mut docker_args: Vec<String> = vec![
             "run".into(), "--rm".into(),
@@ -1302,20 +1372,26 @@ pub fn run_local_single_pass_verification(
             docker_args.push(seed.trim().to_string());
             docker_args.push("--perturbed".into());
         }
+        // Inspect the Docker image AFTER `docker run` completes so first-time auto-pulled
+        // images still record their real ghcr.io RepoDigest for official attestation.
         match Command::new("docker").args(&docker_args).output() {
             Ok(o) => {
+                let env_info = inspect_docker_image_env(&problem.docker_image);
                 let code = o.status.code().unwrap_or(1);
                 let so = String::from_utf8_lossy(&o.stdout).to_string();
                 let se = String::from_utf8_lossy(&o.stderr).to_string();
                 let combined = format!("{so}\n{se}");
                 (code, so, combined, env_info)
             }
-            Err(e) => (
-                127,
-                String::new(),
-                format!("Failed to invoke docker ({e}). Ensure Docker is running and pull {}", problem.docker_image),
-                env_info,
-            ),
+            Err(e) => {
+                let env_info = inspect_docker_image_env(&problem.docker_image);
+                (
+                    127,
+                    String::new(),
+                    format!("Failed to invoke docker ({e}). Ensure Docker is running and pull {}", problem.docker_image),
+                    env_info,
+                )
+            }
         }
     } else {
         let env_info = inspect_commercial_openpdk_env(openpdk_dir);
@@ -1501,6 +1577,9 @@ mod tests {
 
         let vcvs_cheat = ".subckt ota5t_dut vdd vss vinp vinn vout ibias\nE1 vout vss vinp vinn 1000\n.ends\n";
         assert!(sanitize_dut(vcvs_cheat, &p.dut_format, &p.dut_name, &p.ports).is_err());
+
+        let noisy_cheat = ".subckt ota5t_dut vdd vss vinp vinn vout ibias\nXM1 vout vinn t vss sky130_fd_pr__nfet_01v8 L=0.5 W=4 nf=1\nR1 vdd vout 1k noisy=0\n.ends\n";
+        assert!(sanitize_dut(noisy_cheat, &p.dut_format, &p.dut_name, &p.ports).is_err());
     }
 
     #[test]
@@ -1513,11 +1592,15 @@ mod tests {
 
     #[test]
     fn audits_jsonl_session_for_zero_sim_and_catches_ngspice_cheating() {
-        let clean_jsonl = r#"{"message":{"role":"assistant","model":"claude-opus-4-6","usage":{"thinking_tokens":1450},"content":[{"type":"tool_use","name":"write_file","input":{"path":"dut.sp"}}]}}"#;
+        let clean_jsonl = r#"{"message":{"role":"assistant","model":"claude-opus-4-6","usage":{"input_tokens":3200,"cache_read_input_tokens":12000,"cache_creation_input_tokens":800,"output_tokens":1950,"thinking_tokens":1450},"content":[{"type":"tool_use","name":"write_file","input":{"path":"dut.sp"}}]}}"#;
         let clean = audit_jsonl_slice("claude-code", clean_jsonl, "Claude Code", "fallback", 18000);
         assert_eq!(clean.detected_model, "claude-opus-4-6");
         assert_eq!(clean.turn_count, 1);
         assert_eq!(clean.sim_calls_detected, 0);
+        assert_eq!(clean.input_tokens, 3200);
+        assert_eq!(clean.cached_tokens, 12000);
+        assert_eq!(clean.cache_write_tokens, 800);
+        assert_eq!(clean.output_tokens, 1950);
         assert_eq!(clean.thinking_tokens, 1450);
 
         let cheat_jsonl = concat!(

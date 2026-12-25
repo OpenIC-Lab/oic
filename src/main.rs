@@ -2473,7 +2473,14 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     println!("Model:        {}", audit.detected_model);
                     println!("Turns:        {}", audit.turn_count);
                     println!("Sim Calls:    {}", audit.sim_calls_detected);
-                    println!("Thinking Tok: {}", audit.thinking_tokens);
+                    println!(
+                        "Tokens:       in={} cached={} cache_w={} out={} thinking={}",
+                        audit.input_tokens,
+                        audit.cached_tokens,
+                        audit.cache_write_tokens,
+                        audit.output_tokens,
+                        audit.thinking_tokens
+                    );
                     println!("Elapsed:      {} ms", audit.elapsed_ms);
                     println!("Tools Used:   {}", if audit.tool_calls.is_empty() { "-".into() } else { audit.tool_calls.join(", ") });
                 }
@@ -2604,6 +2611,17 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     println!("Verdict:         {} [Grade {}]", final_exam.status.to_uppercase(), final_exam.grade_tier);
                     println!("Score:           {:.2} / 100 (miss={:.2}% · compliance={:.1}%)", final_exam.score, final_exam.miss_distance_pct, final_exam.compliance_pct);
                     println!("Model / Harness: {} ({})", final_exam.detected_model, final_exam.harness);
+                    if final_exam.output_tokens > 0 || final_exam.input_tokens > 0 || final_exam.est_cost_usd > 0.0 {
+                        let cost_str = if final_exam.est_cost_usd > 0.0 {
+                            format!("${:.4}", final_exam.est_cost_usd)
+                        } else {
+                            "n/a".into()
+                        };
+                        println!(
+                            "Tokens / Cost:   in={} cached={} out={} · est_cost={}",
+                            final_exam.input_tokens, final_exam.cached_tokens, final_exam.output_tokens, cost_str
+                        );
+                    }
                     println!("Attestation:     docker_verified={} · session_audit={}", final_exam.docker_verified, final_exam.audit_verdict);
                     let suite_url = if final_exam.suite_slug.is_empty() { "ramanujan" } else { final_exam.suite_slug.as_str() };
                     println!("Leaderboard:     {}/bench/{}", host.trim_end_matches('/'), suite_url);
@@ -2638,13 +2656,22 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                                 format!("{:.1}% ({}/{})", e.pass_at_1_pct, e.passed_count, e.total_started),
                                 format!("{:.1}", e.avg_score),
                                 format!("{:.1}s", e.avg_elapsed_ms as f64 / 1000.0),
-                                e.avg_thinking_tokens.to_string(),
+                                if e.avg_output_tokens > 0 {
+                                    e.avg_output_tokens.to_string()
+                                } else {
+                                    e.avg_thinking_tokens.to_string()
+                                },
+                                if e.avg_cost_usd > 0.0 {
+                                    format!("${:.3}", e.avg_cost_usd)
+                                } else {
+                                    "-".into()
+                                },
                                 format!("{}/{}", e.docker_verified_count, e.total_started),
                             ]
                         })
                         .collect();
                     print_table(
-                        &["RANK", "MODEL", "HARNESS", "TIER", "PASS@1", "SCORE", "TIME", "THINKING", "DOCKER"],
+                        &["RANK", "MODEL", "HARNESS", "TIER", "PASS@1", "SCORE", "TIME", "OUT TOK", "COST", "DOCKER"],
                         &rows,
                     );
                 }
