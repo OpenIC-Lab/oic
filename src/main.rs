@@ -2424,10 +2424,15 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         "taskPath": task_path,
                         "variant": params,
                     }))?;
+                } else if ramanujan::is_iterative_porting_problem(&prob) {
+                    eprintln!("Started AnalogPortingBench Full-Flow Task {} ({} · {} · tier={})", exam.id, prob.id, prob.track, exam.tier);
+                    eprintln!("Task spec: {} (local ngspice/magic/netgen/klayout iteration allowed inside container)", task_path.display());
+                    eprintln!("Deliver schematic `{dut_name}` and canonical GDSII `dut.gds`, then run: oic bench submit {dut_name} --layout dut.gds");
+                    println!("{}", exam.id);
                 } else {
                     eprintln!("Started Ramanujan Exam {} ({} · {} · tier={})", exam.id, prob.id, prob.track, exam.tier);
                     eprintln!("Task spec: {} (ZERO simulator/script calls allowed!)", task_path.display());
-                    eprintln!("Write your single-shot circuit to {dut_name}, then run: oic ramanujan submit {dut_name}");
+                    eprintln!("Write your single-shot circuit to {dut_name}, then run: oic bench submit {dut_name}");
                     println!("{}", exam.id);
                 }
             }
@@ -2463,11 +2468,13 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 let cwd = std::env::current_dir()
                     .map_err(|e| OicError::General(format!("read cwd: {e}")))?;
                 let (_, active) = ramanujan::load_active_exam(&cwd)?;
+                let allow_eda = ramanujan::is_iterative_porting_problem(&active.problem);
                 let audit = ramanujan::audit_local_sessions_since(
                     &active.session_baselines,
                     active.started_at,
                     &active.harness,
                     &active.model_name,
+                    allow_eda,
                 );
                 if cli.format == OutputFormat::Json {
                     print_json(&audit)?;
@@ -2491,6 +2498,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
             }
             BenchCommands::Submit {
                 dut,
+                layout,
                 infeasible,
                 engine: eng_override,
                 openpdk_dir,
@@ -2499,6 +2507,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                 let cwd = std::env::current_dir()
                     .map_err(|e| OicError::General(format!("read cwd: {e}")))?;
                 let (active_path, active) = ramanujan::load_active_exam(&cwd)?;
+                let is_porting = ramanujan::is_iterative_porting_problem(&active.problem);
                 let raw_dut = if let Some(ref reason) = infeasible {
                     format!("VERDICT: INFEASIBLE\nREASON: {}\n", reason.trim())
                 } else if let Some(ref dut_path) = dut {
@@ -2509,6 +2518,12 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         "provide either a circuit file (`dut.sp`/`dut.v`) or `--infeasible \"<physical proof>\"`".into(),
                     ));
                 };
+                if is_porting && infeasible.is_none() && layout.is_none() {
+                    return Err(OicError::General(format!(
+                        "{} is a Full-Flow Porting task requiring physical layout signoff: pass `--layout dut.gds` (export from Magic via `gds write dut.gds`)",
+                        active.problem.id
+                    )));
+                }
                 let sanitized = ramanujan::sanitize_dut(
                     &raw_dut,
                     &active.problem.dut_format,
@@ -2525,6 +2540,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     active.started_at,
                     &active.harness,
                     fallback_model,
+                    is_porting,
                 );
 
                 // Commit-Before-Verify: seal SHA-256 + session audit on OpenIC BEFORE running EDA!
@@ -2587,6 +2603,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     &active.exam_id,
                     &active.server_nonce,
                     openpdk_dir.as_deref(),
+                    layout.as_deref(),
                 )?;
 
                 let payload = serde_json::json!({
@@ -2701,6 +2718,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                     &replay_engine,
                     &exam.id,
                     "replay",
+                    None,
                     None,
                 )?;
                 if cli.format == OutputFormat::Json {

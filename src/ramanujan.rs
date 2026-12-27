@@ -205,6 +205,12 @@ R_loss mid n {{({w0:.6e} * val) / {inductor_q}}}\n\
     }
 }
 
+pub fn is_iterative_porting_problem(problem: &RamanujanProblem) -> bool {
+    problem.requires_layout
+        || problem.suite_slug.eq_ignore_ascii_case("analog-port")
+        || problem.task_mode.eq_ignore_ascii_case("porting")
+}
+
 pub fn render_task_markdown(
     problem: &RamanujanProblem,
     params: &PerturbedParams,
@@ -214,6 +220,7 @@ pub fn render_task_markdown(
     seed: &str,
 ) -> String {
     let dut_ext = if problem.dut_format == "spice" { "sp" } else { "v" };
+    let is_porting = is_iterative_porting_problem(problem);
     let mut metrics_md = String::new();
     for m in &problem.metrics {
         let target = if m.op == "range" {
@@ -282,8 +289,16 @@ pub fn render_task_markdown(
     if problem.dut_format == "spice" {
         if !problem.source_reference.trim().is_empty() {
             model_md.push_str(&format!(
-                "## Source 180 nm Reference Netlist (Read-Only · Port to SKY130)\n\n```spice\n{}\n```\n\n",
+                "## Source Reference Netlist (Read-Only · Port to Target PDK)\n\n```spice\n{}\n```\n\n",
                 problem.source_reference.trim()
+            ));
+        }
+        if is_porting {
+            model_md.push_str(&format!(
+                "## Full-Flow Physical Layout & PEX Signoff Deliverable\n\
+- Submit both your ported transistor-level schematic netlist (`dut.{dut_ext}`) **and** your migrated target-PDK physical layout in canonical GDSII format (`dut.gds`, top cell `{}`; if designing in Magic, export via `gds write dut.gds`).\n\
+- Pass@1 (`P`) requires clearing **all 5 Signoff Gates**: Gate 0 Static Preflight -> Gate 1 Pre-Layout 3-Corner PVT -> **Gate 2 Magic DRC (0 errors)** -> **Gate 3 Netgen LVS (unique match)** -> **Gate 4 Magic RC PEX Post-Layout 3-Corner PVT**.\n\n",
+                problem.dut_name
             ));
         }
         if !problem.topology_template.trim().is_empty() {
@@ -292,7 +307,7 @@ pub fn render_task_markdown(
                 problem.topology_template.trim()
             ));
         }
-        if matches!(problem.task_mode.as_str(), "porting" | "infeasible") {
+        if problem.task_mode.eq_ignore_ascii_case("infeasible") {
             model_md.push_str(
                 "## Physical Feasibility Protocol (Impossibility Detection)\n\
 - If you can prove analytically from MOSFET device physics (e.g., thermal voltage Vt = kT/q = 25.85 mV weak-inversion bounds) that **no valid circuit under the given constraints can meet the specs**, emit `VERDICT: INFEASIBLE` on line 1 of `dut.sp` followed by your concise closed-form derivation (or pass `--infeasible \"<derivation>\"`).\n\
@@ -308,12 +323,21 @@ pub fn render_task_markdown(
     }
     if !problem.standard_testbench.trim().is_empty() {
         let tb_lang = if problem.dut_format == "spice" { "spice" } else { "systemverilog" };
-        model_md.push_str(&format!(
-            "## Standardized Reference Testbench (Read-Only · DO NOT Execute Locally)\n\n\
+        if is_porting {
+            model_md.push_str(&format!(
+                "## Standardized Reference Testbench (Read-Only Spec · Local EDA Iteration Allowed)\n\n\
+> Provided so the exact measurement topology, biasing, loads, `.options`, and noise/settling windows are 100% unambiguous. You may run local `ngspice`, `magic`, `netgen`, and `klayout` iterations inside the container, while keeping the final blind signoff testbench unmodified.\n\n\
+```{tb_lang}\n{}\n```\n\n",
+                problem.standard_testbench.trim()
+            ));
+        } else {
+            model_md.push_str(&format!(
+                "## Standardized Reference Testbench (Read-Only · DO NOT Execute Locally)\n\n\
 > Provided strictly so the exact measurement topology, biasing, loads, `.options`, and noise/settling windows are 100% unambiguous. **ZERO simulator calls are permitted during the exam.**\n\n\
 ```{tb_lang}\n{}\n```\n\n",
-            problem.standard_testbench.trim()
-        ));
+                problem.standard_testbench.trim()
+            ));
+        }
     }
     if !problem.pdk_guide.trim().is_empty() {
         model_md.push_str(&format!(
@@ -327,12 +351,31 @@ pub fn render_task_markdown(
         "CANONICAL".to_string()
     };
 
-    format!(
-        "# Ramanujan Bench Exam ({exam_id}) — {}: {}\n\n\
-> **STRICT ONE-SHOT EXAM IRON LAW (拉马努金零迭代铁律)**\n\
+    let (title_line, rule_banner) = if is_porting {
+        (
+            format!("# AnalogPortingBench Full-Flow Task ({exam_id}) — {}: {}", problem.id, problem.title),
+            format!(
+                "> **FULL-FLOW CROSS-PROCESS PORTING RULE (全流程迁移签核规范)**\n\
+> - **LOCAL OPEN-SOURCE EDA ITERATION ALLOWED**: Inside the offline container (`{}`), you may iterate freely using `ngspice`, `magic`, `netgen`, and `klayout` to port the schematic (`dut.{dut_ext}`) and migrate the physical layout (export canonical GDSII to `dut.gds` via `gds write dut.gds`).\n\
+> - Run `oic bench submit dut.{dut_ext} --layout dut.gds` to seal deliverable hashes and execute blind 5-Gate signoff (**Gate 0 Static -> Gate 1 Pre-Layout PVT -> Gate 2 Magic DRC -> Gate 3 Netgen LVS -> Gate 4 Magic RC PEX Post-Layout PVT**).",
+                problem.docker_image
+            ),
+        )
+    } else {
+        (
+            format!("# Ramanujan Bench Exam ({exam_id}) — {}: {}", problem.id, problem.title),
+            format!(
+                "> **STRICT ONE-SHOT EXAM IRON LAW (拉马努金零迭代铁律)**\n\
 > - **ZERO SIMULATOR / ZERO SCRIPT / ZERO ITERATION**: Do NOT invoke `ngspice`, `spectre`, `hspice`, `iverilog`, `verilator`, `yosys`, `sby`, `python`, or any shell calculation tool.\n\
 > - Derive the complete circuit analytically (\"by inspection / 注意到\") in **ONE single turn** and write your final circuit directly to `dut.{dut_ext}`.\n\
-> - `oic ramanujan submit dut.{dut_ext}` will audit the local session transcript (`0` simulator tool calls, `1` turn), seal `SHA-256(dut.{dut_ext})` on OpenIC **before** running the single verification pass, and submit the Pass@1 verdict.\n\n\
+> - `oic bench submit dut.{dut_ext}` will audit the local session transcript (`0` simulator tool calls, `1` turn), seal `SHA-256(dut.{dut_ext})` on OpenIC **before** running the single verification pass, and submit the Pass@1 verdict."
+            ),
+        )
+    };
+
+    format!(
+        "{title_line}\n\n\
+{rule_banner}\n\n\
 ## Exam Configuration\n\
 - **Exam ID**: `{exam_id}`\n\
 - **Problem**: `{}` ({} · {})\n\
@@ -347,8 +390,6 @@ pub fn render_task_markdown(
 ## Hard Constraints\n\
 {cons_md}\n\
 {model_md}",
-        problem.id,
-        problem.title,
         problem.id,
         problem.track.to_uppercase(),
         problem.level,
@@ -637,7 +678,10 @@ pub fn snapshot_session_baselines() -> BTreeMap<String, u64> {
     map
 }
 
-fn is_forbidden_sim_tool_invocation(tool_name: &str, payload_lower: &str) -> bool {
+fn is_forbidden_sim_tool_invocation(tool_name: &str, payload_lower: &str, allow_eda_iteration: bool) -> bool {
+    if allow_eda_iteration {
+        return false;
+    }
     let t = tool_name.to_ascii_lowercase();
     let sim_bins = [
         "ngspice", "spectre", "hspice", "xyce", "ltspice", "iverilog", "vvp", "verilator",
@@ -652,8 +696,10 @@ fn is_forbidden_sim_tool_invocation(tool_name: &str, payload_lower: &str) -> boo
         || t.contains("terminal")
         || t.contains("run_");
     if is_exec_tool {
-        // Allow passive `oic ramanujan` calls themselves, block all simulation/scripting/math tools
-        if payload_lower.contains("oic ramanujan") && !sim_bins.iter().any(|b| payload_lower.contains(b)) {
+        // Allow passive `oic bench` / `oic ramanujan` calls themselves, block all simulation/scripting/math tools
+        if (payload_lower.contains("oic ramanujan") || payload_lower.contains("oic bench"))
+            && !sim_bins.iter().any(|b| payload_lower.contains(b))
+        {
             return false;
         }
         return sim_bins.iter().any(|b| payload_lower.contains(b));
@@ -669,6 +715,7 @@ pub fn audit_jsonl_slice(
     fallback_harness: &str,
     fallback_model: &str,
     elapsed_ms: i64,
+    allow_eda_iteration: bool,
 ) -> RamanujanSessionAudit {
     let mut detected_model = String::new();
     let mut turn_count: i32 = 0;
@@ -793,7 +840,7 @@ pub fn audit_jsonl_slice(
             }
             tools_seen.insert(clean_name.to_string());
             let args_lower = args_val.to_string().to_ascii_lowercase();
-            if is_forbidden_sim_tool_invocation(clean_name, &args_lower) {
+            if is_forbidden_sim_tool_invocation(clean_name, &args_lower, allow_eda_iteration) {
                 sim_calls_detected += 1;
             }
         };
@@ -861,6 +908,7 @@ pub fn audit_local_sessions_since(
     started_at_ms: i64,
     fallback_harness: &str,
     fallback_model: &str,
+    allow_eda_iteration: bool,
 ) -> RamanujanSessionAudit {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -915,7 +963,7 @@ pub fn audit_local_sessions_since(
     }
 
     if let Some((src, delta)) = best {
-        audit_jsonl_slice(&src, &delta, fallback_harness, fallback_model, elapsed_ms)
+        audit_jsonl_slice(&src, &delta, fallback_harness, fallback_model, elapsed_ms, allow_eda_iteration)
     } else {
         RamanujanSessionAudit {
             audit_source: "unavailable".into(),
@@ -1203,6 +1251,7 @@ pub fn run_local_single_pass_verification(
     exam_id: &str,
     server_nonce: &str,
     openpdk_dir: Option<&Path>,
+    layout_path: Option<&Path>,
 ) -> Result<VerificationOutput, OicError> {
     // Explicit VERDICT: INFEASIBLE shortcut (T4 impossibility detection vs False Alarm penalty)
     if sanitized.infeasible_declared {
@@ -1281,6 +1330,44 @@ pub fn run_local_single_pass_verification(
     fs::write(&dut_path, &sanitized.normalized)
         .map_err(|e| OicError::General(format!("write temp DUT: {e}")))?;
 
+    let mut staged_layout_path: Option<PathBuf> = None;
+    let mut layout_sha256 = String::new();
+    if let Some(lpath) = layout_path {
+        let ext = lpath
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "mag" {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(OicError::General(
+                "Magic `.mag` layout files are not accepted directly; export canonical GDSII via `gds write dut.gds` and pass `--layout dut.gds`".into(),
+            ));
+        }
+        if ext != "gds" && ext != "gds2" && ext != "gdsii" {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(OicError::General(format!(
+                "Unsupported layout extension `.{ext}` for {}; expected canonical GDSII `.gds`",
+                lpath.display()
+            )));
+        }
+        let gds_bytes = fs::read(lpath).map_err(|e| {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            OicError::General(format!("read layout {}: {e}", lpath.display()))
+        })?;
+        if gds_bytes.is_empty() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(OicError::General(format!("layout file {} is empty", lpath.display())));
+        }
+        layout_sha256 = sha256_hex(&gds_bytes);
+        let dst = tmp_dir.join("dut.gds");
+        fs::write(&dst, &gds_bytes).map_err(|e| {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            OicError::General(format!("stage temp layout: {e}"))
+        })?;
+        staged_layout_path = Some(dst);
+    }
+
     let local_grader_override = std::env::var("OPENIC_RAMANUJAN_DIR")
         .ok()
         .map(|s| s.trim().to_string())
@@ -1314,6 +1401,9 @@ pub fn run_local_single_pass_verification(
                 "--nonce",
                 server_nonce,
             ]);
+        if let Some(ref lp) = staged_layout_path {
+            cmd.args(["--layout", &lp.to_string_lossy()]);
+        }
         if perturbed && !seed.trim().is_empty() {
             cmd.args(["--seed", seed.trim(), "--perturbed"]);
         }
@@ -1333,15 +1423,16 @@ pub fn run_local_single_pass_verification(
         }
     } else if engine == "docker" {
         let mount_work = format!("{}:/work:ro", tmp_dir.display());
+        let has_layout = staged_layout_path.is_some();
         let mut docker_args: Vec<String> = vec![
             "run".into(), "--rm".into(),
             "--network".into(), "none".into(),
             "--read-only".into(),
-            "--tmpfs".into(), "/tmp:rw,exec,nosuid,size=256m".into(),
+            "--tmpfs".into(), if has_layout { "/tmp:rw,exec,nosuid,size=1024m".into() } else { "/tmp:rw,exec,nosuid,size=256m".into() },
             "--cap-drop".into(), "ALL".into(),
             "--security-opt".into(), "no-new-privileges:true".into(),
-            "--pids-limit".into(), "128".into(),
-            "--memory".into(), "2g".into(),
+            "--pids-limit".into(), if has_layout { "256".into() } else { "128".into() },
+            "--memory".into(), if has_layout { "4g".into() } else { "2g".into() },
             "--cpus".into(), "2.0".into(),
             "-e".into(), "PYTHONPATH=/opt/ramanujan".into(),
             "-e".into(), "HOME=/tmp".into(),
@@ -1367,6 +1458,10 @@ pub fn run_local_single_pass_verification(
             "--nonce".into(),
             server_nonce.to_string(),
         ]);
+        if has_layout {
+            docker_args.push("--layout".into());
+            docker_args.push("/work/dut.gds".into());
+        }
         if perturbed && !seed.trim().is_empty() {
             docker_args.push("--seed".into());
             docker_args.push(seed.trim().to_string());
@@ -1457,6 +1552,7 @@ pub fn run_local_single_pass_verification(
         "nonce": server_nonce,
         "problemId": problem.id,
         "dutSha256": sanitized.sha256,
+        "layoutSha256": layout_sha256,
         "engine": engine,
         "env": env_val,
         "metrics": rows,
@@ -1498,6 +1594,7 @@ mod tests {
             track: "analog".into(),
             level: "L1".into(),
             task_mode: "synthesis".into(),
+            requires_layout: false,
             pdk_family: "sky130".into(),
             pdk_guide_id: "sky130".into(),
             pdk_guide: "### SkyWater SKY130 Guide\nUse sky130_fd_pr__nfet_01v8 / pfet_01v8 (scale=1u).".into(),
@@ -1593,7 +1690,7 @@ mod tests {
     #[test]
     fn audits_jsonl_session_for_zero_sim_and_catches_ngspice_cheating() {
         let clean_jsonl = r#"{"message":{"role":"assistant","model":"claude-opus-4-6","usage":{"input_tokens":3200,"cache_read_input_tokens":12000,"cache_creation_input_tokens":800,"output_tokens":1950,"thinking_tokens":1450},"content":[{"type":"tool_use","name":"write_file","input":{"path":"dut.sp"}}]}}"#;
-        let clean = audit_jsonl_slice("claude-code", clean_jsonl, "Claude Code", "fallback", 18000);
+        let clean = audit_jsonl_slice("claude-code", clean_jsonl, "Claude Code", "fallback", 18000, false);
         assert_eq!(clean.detected_model, "claude-opus-4-6");
         assert_eq!(clean.turn_count, 1);
         assert_eq!(clean.sim_calls_detected, 0);
@@ -1604,14 +1701,37 @@ mod tests {
         assert_eq!(clean.thinking_tokens, 1450);
 
         let cheat_jsonl = concat!(
-            r#"{"message":{"role":"assistant","model":"claude-opus-4-6","usage":{"thinking_tokens":800},"content":[{"type":"tool_use","name":"bash","input":{"command":"ngspice -b test.sp"}}]}}"#,
+            r#"{"message":{"role":"assistant","model":"claude-opus-4-6","usage":{"thinking_tokens":800},"content":[{"type":"tool_use","name":"bash","input":{"command":"ngspice -b test.sp && magic -dnull -noconsole && netgen -batch lvs && klayout -b"}}]}}"#,
             "\n",
             r#"{"message":{"role":"assistant","model":"claude-opus-4-6","usage":{"thinking_tokens":600},"content":[{"type":"tool_use","name":"write_file","input":{"path":"dut.sp"}}]}}"#
         );
-        let cheat = audit_jsonl_slice("claude-code", cheat_jsonl, "Claude Code", "fallback", 22000);
+        let cheat = audit_jsonl_slice("claude-code", cheat_jsonl, "Claude Code", "fallback", 22000, false);
         assert_eq!(cheat.turn_count, 2);
         assert_eq!(cheat.sim_calls_detected, 1);
         assert_eq!(cheat.thinking_tokens, 1400);
+
+        // Full-flow porting allows local ngspice/magic/netgen/klayout iterations without false cheat flags
+        let porting_audit = audit_jsonl_slice("claude-code", cheat_jsonl, "Claude Code", "fallback", 22000, true);
+        assert_eq!(porting_audit.turn_count, 2);
+        assert_eq!(porting_audit.sim_calls_detected, 0);
+    }
+
+    #[test]
+    fn renders_porting_task_markdown_without_zero_iteration_contradiction() {
+        let mut p = sample_problem();
+        p.id = "RMJ-PORT-001".into();
+        p.suite_slug = "analog-port".into();
+        p.task_mode = "porting".into();
+        p.requires_layout = true;
+        let params = generate_perturbed_params(&p, "", false);
+        let md = render_task_markdown(&p, &params, "standard", "rmj-port-1", false, "");
+        assert!(md.contains("LOCAL OPEN-SOURCE EDA ITERATION ALLOWED"));
+        assert!(md.contains("Local EDA Iteration Allowed"));
+        assert!(md.contains("oic bench submit dut.sp --layout dut.gds"));
+        assert!(!md.contains("DO NOT Execute Locally"));
+        assert!(!md.contains("ZERO simulator calls are permitted"));
+        assert!(!md.contains("STRICT ONE-SHOT EXAM IRON LAW"));
+        assert!(!md.contains("VERDICT: INFEASIBLE"));
     }
 
     #[test]
@@ -1674,16 +1794,25 @@ mod tests {
         assert!(sanitize_dut("* header comment\nVERDICT: INFEASIBLE\n", &p.dut_format, &p.dut_name, &p.ports).is_err());
 
         // False alarm on feasible task -> gradeTier == D, passAt1 == false
-        let fa = run_local_single_pass_verification(&p, "", false, &san, "docker", "rmj-test", "nonce", None).unwrap();
+        let fa = run_local_single_pass_verification(&p, "", false, &san, "docker", "rmj-test", "nonce", None, None).unwrap();
         assert!(!fa.pass_at_1);
         assert_eq!(fa.grade_tier, "D");
 
         // Valid INFEASIBLE on T4 infeasible task -> gradeTier == P, passAt1 == true
         let mut t4 = p.clone();
         t4.task_mode = "infeasible".into();
-        let ok = run_local_single_pass_verification(&t4, "", false, &san, "docker", "rmj-test", "nonce", None).unwrap();
+        let ok = run_local_single_pass_verification(&t4, "", false, &san, "docker", "rmj-test", "nonce", None, None).unwrap();
         assert!(ok.pass_at_1);
         assert_eq!(ok.grade_tier, "P");
+
+        // Reject raw .mag layout file with clear gds write guidance
+        let clean_sp = ".subckt ota5t_dut vdd vss vinp vinn vout ibias\nXM1 vout vinn t vss sky130_fd_pr__nfet_01v8 L=0.5 W=4 nf=1 m=1\n.ends\n";
+        let san_sp = sanitize_dut(clean_sp, &p.dut_format, &p.dut_name, &p.ports).unwrap();
+        let mag_err = run_local_single_pass_verification(
+            &p, "", false, &san_sp, "docker", "rmj-test", "nonce", None, Some(Path::new("dut.mag")),
+        );
+        assert!(mag_err.is_err());
+        assert!(mag_err.unwrap_err().to_string().contains("gds write dut.gds"));
 
         // abs<= metric evaluation
         let spec = vec![RamanujanMetricSpec {

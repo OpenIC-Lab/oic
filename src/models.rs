@@ -869,6 +869,8 @@ pub struct RamanujanProblem {
     #[serde(default)]
     pub task_mode: String,
     #[serde(default)]
+    pub requires_layout: bool,
+    #[serde(default)]
     pub pdk_family: String,
     #[serde(default)]
     pub pdk_guide_id: String,

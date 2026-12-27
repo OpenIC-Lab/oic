@@ -2,7 +2,7 @@ name: CI (cargo test)
 
 on:
   push:
-    branches: ["main", "feat/**"]
+    branches: ["main", "beta", "feat/**"]
   pull_request:
 
 env:

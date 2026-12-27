@@ -674,7 +674,7 @@ pub enum BenchCommands {
     Start {
         /// Problem ID (e.g. `RMJ-ANA-001`, `RMJ-PORT-001`, `RMJ-DIG-002`, `RMJ-RF-001`)
         problem_id: String,
-        /// Thinking/time budget tier (`instant` | `standard`)
+        /// Thinking/time budget tier (`instant` | `standard` | `extended` | `deep`)
         #[arg(long, default_value = "standard")]
         tier: String,
         /// Request a server-seeded perturbed PDK corner / frequency variant (anti-memorization)
@@ -705,8 +705,11 @@ pub enum BenchCommands {
 
     /// Commit-Before-Verify: audit local session, seal DUT SHA-256 on server, run 1-pass Docker/OpenPDK check, and submit verdict
     Submit {
-        /// Path to the single-shot circuit file (`dut.sp` or `dut.v`); optional if `--infeasible` is specified
+        /// Path to the circuit file (`dut.sp` or `dut.v`); optional if `--infeasible` is specified
         dut: Option<PathBuf>,
+        /// Path to canonical GDSII layout file (`dut.gds`) for full-flow porting tasks (`.mag` is rejected; export via `gds write dut.gds`)
+        #[arg(long)]
+        layout: Option<PathBuf>,
         /// Declare the target specification physically infeasible with a concise closed-form derivation (>= 24 chars)
         #[arg(long)]
         infeasible: Option<String>,
@@ -1444,6 +1447,29 @@ mod tests {
             bench_ls.command,
             Commands::Bench {
                 action: BenchCommands::Ls { suite: Some(_), .. }
+            }
+        ));
+
+        let bench_port_submit = Cli::try_parse_from([
+            "oic",
+            "bench",
+            "submit",
+            "dut.sp",
+            "--layout",
+            "dut.gds",
+            "--engine",
+            "in-container",
+        ])
+        .expect("should parse oic bench submit --layout dut.gds");
+        assert!(matches!(
+            bench_port_submit.command,
+            Commands::Bench {
+                action: BenchCommands::Submit {
+                    dut: Some(_),
+                    layout: Some(_),
+                    engine: Some(_),
+                    ..
+                }
             }
         ));
 
