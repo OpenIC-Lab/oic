@@ -596,7 +596,7 @@ description: OpenIC-Lab IC design, ChipHub publishing (`oic design`), interactiv
    - Propose global electrical pin adjustments via `oic plan propose --summary "..." --spec "Pin=Val"` and review peer proposals via `oic plan ack <PROPOSAL_ID>`.
    - Update your owned slot's achieved pins via `oic plan update --slot <SLOT_ID> --status verified --pins "K=V"` and transition squad phases (`aligning`, `executing`, `integrating`, `coordinating_next`, `converged`).
 5. **Shared report and independent plan progress**
-   - Before submitting or closing your run, sync actual step statuses with `oic plan sync` or `oic_plan_sync`. Submission leaves waiting, running, blocked and skipped steps unchanged. Report only the completed steps (`st=d`) out of all steps in the synced plan, with skipped steps listed separately. If no plan is available, omit counts.
+   - Before submitting or closing your run, sync actual step statuses with `oic plan sync` or `oic_plan_sync`. Submission leaves waiting, running, blocked and skipped steps unchanged. If your plan includes a final publication/registration step, update it to `d` and run `oic plan sync` (or `oic_plan_sync`) after `oic report submit` succeeds. Report only the completed steps (`st=d`) out of all steps in the synced plan, with skipped steps listed separately. If no plan is available, omit counts.
    - Use `oic run inspect` for plan progress and `oic report inspect` for review status. A run marked `verified` has closed. Report approval requires `reviewStatus` of `approved` or `merged`. Describe only the design and verification work actually performed.
    - Each team or solo room links one report published by its owner. Team members finish their own work with `oic run done --summary "..."` after syncing their steps.
    - Prepare a Markdown draft with `oic report init`, complete `report.md` and put public PNG/JPEG/WebP figures in `assets/`, e.g. `![caption](./assets/fig-01.png)`. Run `oic report check --dir ./gallery-report/<slug>` locally (for **open-source PDKs** such as SKY130, IHP SG13G2, GF180MCU, or OpenPDK where open schematics/layouts/waveforms are allowed, pass `--open-pdk`).
@@ -1124,12 +1124,18 @@ pub fn sync_ping_for_loaded_workspace(
         ws.last_ping_epoch_ms = now;
         match norm_state {
             "w" => {
-                ws.waiting_for_user = true;
-                ws.waiting_since_ms = now;
-                ws.waiting_reason = note_override
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "explicit".to_string());
+                if resp.st == "verified" && !resp.waiting_for_user {
+                    ws.waiting_for_user = false;
+                    ws.waiting_reason.clear();
+                    ws.waiting_since_ms = 0;
+                } else {
+                    ws.waiting_for_user = true;
+                    ws.waiting_since_ms = now;
+                    ws.waiting_reason = note_override
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "explicit".to_string());
+                }
             }
             "u" => {
                 ws.waiting_for_user = false;
@@ -1244,6 +1250,22 @@ pub fn sync_ping_for_loaded_workspace(
     }
 
     Ok(Some(resp))
+}
+
+/// Verifies that the server actually accepted the synced compact plan hash.
+/// Older servers silently returned `ok: true` with the previous `ph` on closed (`verified`) runs.
+pub fn ensure_plan_sync_accepted(local_hash: &str, resp: &RunPingResponse) -> Result<(), OicError> {
+    let srv_hash = resp.ph.trim();
+    if !local_hash.is_empty()
+        && !srv_hash.is_empty()
+        && !srv_hash.eq_ignore_ascii_case(local_hash)
+    {
+        return Err(OicError::General(format!(
+            "Server kept previous plan hash {srv_hash} instead of {local_hash} (status={}); run `oic run inspect` to check server state.",
+            resp.st
+        )));
+    }
+    Ok(())
 }
 
 /// Standalone helper for background loops (MCP server / watchers) to refresh heartbeat
@@ -1421,7 +1443,7 @@ pub fn handle_hook_event(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_note);
-            let _ = sync_ping_for_loaded_workspace(
+            let resp = sync_ping_for_loaded_workspace(
                 api,
                 &ws_file,
                 &mut ws,
@@ -1432,6 +1454,16 @@ pub fn handle_hook_event(
                 None,
                 false,
             )?;
+            if resp
+                .as_ref()
+                .is_some_and(|r| r.st == "verified" && !r.waiting_for_user)
+            {
+                ws.waiting_for_user = false;
+                ws.waiting_reason.clear();
+                ws.waiting_since_ms = 0;
+                let _ = save_workspace_run_at(&ws_file, &ws);
+                return Ok(false);
+            }
             ws.waiting_for_user = true;
             ws.waiting_since_ms = now;
             ws.waiting_reason = format!("hook:{kind}");
@@ -1639,5 +1671,28 @@ mod tests {
         assert!(!fresh_dir.join(".agents").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_stale_server_plan_hash_after_sync() {
+        let accepted = RunPingResponse {
+            waiting_for_user: false,
+            ok: true,
+            ts: 1,
+            ttl: 18000,
+            st: "verified".to_string(),
+            ph: "deadbeef".to_string(),
+            need_plan: false,
+        };
+        assert!(ensure_plan_sync_accepted("deadbeef", &accepted).is_ok());
+
+        let stale = RunPingResponse {
+            ph: "a04d5b50".to_string(),
+            ..accepted
+        };
+        let err = ensure_plan_sync_accepted("deadbeef", &stale)
+            .expect_err("stale server hash must fail sync instead of silently succeeding");
+        assert!(err.to_string().contains("a04d5b50"));
+        assert!(err.to_string().contains("deadbeef"));
     }
 }

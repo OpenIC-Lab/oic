@@ -15,14 +15,15 @@ use serde_json::{json, Value};
 
 use crate::client::ApiClient;
 use crate::config::{
-    find_workspace_run, render_readonly_plan_markdown, stop_ping_daemon,
+    find_workspace_run, load_workspace_plan, render_readonly_plan_markdown, stop_ping_daemon,
     write_readonly_plan_markdown, write_workspace_plan,
 };
 use crate::design;
 use crate::report::{self, ReportLinks};
 use crate::schematic;
 use crate::harness::{
-    poll_and_sync_workspace, sync_workspace_ping_if_due, AGENT_PING_INTERVAL_MS,
+    ensure_plan_sync_accepted, poll_and_sync_workspace, sync_workspace_ping_if_due,
+    AGENT_PING_INTERVAL_MS,
 };
 use crate::models::{
     normalize_and_hash_plan, plan_suffix, run_status, scan_compact_plan_redaction, CompactPlan, OicError,
@@ -482,6 +483,7 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
             if let Some(m) = note {
                 check_clean(m)?;
             }
+            let mut expected_hash = String::new();
             if args.get("s").is_some() || args.get("steps").is_some() {
                 let steps_val = args.get("s").or_else(|| args.get("steps")).cloned().unwrap_or_else(|| json!([]));
                 let goal_val = args.get("g").or_else(|| args.get("goal")).and_then(|v| v.as_str()).unwrap_or("");
@@ -491,7 +493,7 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                     "s": steps_val,
                 }))
                 .map_err(|e| format!("invalid compact plan JSON: {e}"))?;
-                let (norm, _, _) = normalize_and_hash_plan(&raw_plan).map_err(|e| e.to_string())?;
+                let (norm, _, hash) = normalize_and_hash_plan(&raw_plan).map_err(|e| e.to_string())?;
                 let violations = scan_compact_plan_redaction(&norm);
                 if !violations.is_empty() {
                     return Err(format!(
@@ -500,10 +502,16 @@ fn dispatch_mcp_tool(api: &ApiClient, name: &str, args: &Value) -> Result<String
                     ));
                 }
                 write_workspace_plan(Some(&ws_file), &norm).map_err(|e| e.to_string())?;
+                expected_hash = hash;
+            } else if let Ok(Some((_, raw_plan))) = load_workspace_plan(Some(&ws_file), None) {
+                if let Ok((_, _, hash)) = normalize_and_hash_plan(&raw_plan) {
+                    expected_hash = hash;
+                }
             }
             let resp = sync_workspace_ping_if_due(api, true, 0, Some("r"), note, None, true)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "No active workspace run".to_string())?;
+            ensure_plan_sync_accepted(&expected_hash, &resp).map_err(|e| e.to_string())?;
             Ok(format!(
                 "Synced compact plan (.oic/plan.json): status={}, planHash={}, ttl={}s",
                 resp.st,

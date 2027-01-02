@@ -1293,6 +1293,9 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         )?;
                     }
                 }
+                if let Some(ref pr) = synced_resp {
+                    harness::ensure_plan_sync_accepted(&hash, pr)?;
+                }
 
                 if cli.format == OutputFormat::Json {
                     print_json(&serde_json::json!({
@@ -1375,6 +1378,7 @@ fn execute(cli: Cli) -> Result<(), OicError> {
                         Some(&norm_plan),
                     )?
                 };
+                harness::ensure_plan_sync_accepted(&hash, &resp)?;
 
                 if cli.format == OutputFormat::Json {
                     print_json(&serde_json::json!({
